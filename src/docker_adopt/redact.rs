@@ -2,7 +2,8 @@
 //! passwords) in everything these verbs return.
 //!
 //! The declared `role = "admin"` is not yet enforced for plugin tools
-//! (argyle-labs/orca#763), so dry-run output may reach non-admins.
+//! (argyle-labs/orca#763); the verbs check admin themselves, and masking
+//! keeps secrets out of output that is logged or shared onward.
 
 use std::ops::Range;
 use std::sync::OnceLock;

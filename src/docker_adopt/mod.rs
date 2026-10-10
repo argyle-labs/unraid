@@ -16,8 +16,8 @@
 //! The mutating verbs set `execute_gated = false` and own their `execute`
 //! opt-in so the dry run can return the template, fidelity diff and step list
 //! rather than the central gate's generic plan. Opting out of the gate also
-//! opts out of its role check, so [`authorize_execute`] requires an admin
-//! caller identity before anything is applied.
+//! opts out of its role check, so [`require_admin`] runs before any planning:
+//! the dry run inspects containers and reaches root, so it needs admin too.
 
 pub mod host;
 pub mod inspect;
@@ -32,11 +32,11 @@ pub mod template;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::contract::plan::{ExecutionPlan, PlannedChange};
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{self, Value};
 
+use crate::authz::require_admin;
 use host::HostOps;
 use inspect::{
     ContainerInspect, ICON_LABEL, ImageInspect, MANAGED_LABEL, VolumeInspect, live_spec,
@@ -72,21 +72,6 @@ fn icon_base(arg: Option<String>) -> Result<String> {
         .collect();
     template::validate_icon_base(&base, &extra).map_err(|e| anyhow!(e))?;
     Ok(base)
-}
-
-/// Fail closed: applying changes needs an identified admin caller.
-pub fn authorize_execute(tool: &str, caller: Option<&CallerIdentity>) -> Result<()> {
-    match caller {
-        Some(c) if c.role == "admin" => Ok(()),
-        Some(c) => bail!(
-            "{tool}: execute requires role 'admin'; caller '{}' has '{}'",
-            c.username,
-            c.role
-        ),
-        None => bail!(
-            "{tool}: execute refused: the call carries no caller identity, so admin cannot be verified"
-        ),
-    }
 }
 
 // ── steps ────────────────────────────────────────────────────────────────────
@@ -839,8 +824,8 @@ pub struct Snapshot {
     pub conversion_targets: BTreeMap<String, VolumeInspect>,
     /// The container's anonymous volumes the root path found empty.
     pub empty_volumes: BTreeSet<String>,
-    /// Anonymous volumes whose emptiness was not probed (a non-admin
-    /// caller), so their `volume-nocopy` is decided at execute.
+    /// Anonymous volumes whose emptiness could not be probed (no root path,
+    /// or the probe failed), so their `volume-nocopy` is decided at execute.
     pub empty_unknown: BTreeSet<String>,
     pub existing_template: Option<String>,
     /// `(file, <Name>)` of every template in templates-user.
@@ -1334,16 +1319,12 @@ fn redactor_for(c: &ContainerInspect, extra: &[&RunSpec]) -> Redactor {
 }
 
 /// Blocker when the root path cannot be used: none configured, or a
-/// side-effect-free Ping through it fails. Only an admin caller's call
-/// pings, so nobody else reaches root; theirs is checked at execute.
-async fn root_path_blocker(runner: Option<&dyn PrivilegedRunner>, admin: bool) -> Option<String> {
+/// side-effect-free Ping through it fails.
+async fn root_path_blocker(runner: Option<&dyn PrivilegedRunner>) -> Option<String> {
     let runner = match runner {
         None => return Some(privileged::missing_runner_blocker()),
         Some(r) => r,
     };
-    if !admin {
-        return None;
-    }
     match runner.run(&PrivilegedOp::Ping).await {
         Ok(_) => None,
         Err(e) => Some(format!(
@@ -1352,10 +1333,6 @@ async fn root_path_blocker(runner: Option<&dyn PrivilegedRunner>, admin: bool) -
         )),
     }
 }
-
-/// Note for a caller whose dry run did not ping the root path.
-pub const ROOT_UNCHECKED_NOTE: &str =
-    "root path not checked: it is reached for an admin caller only, and is checked at execute";
 
 // ── tools ────────────────────────────────────────────────────────────────────
 
@@ -1602,7 +1579,7 @@ pub fn nocopy_note(s: &Snapshot, conversions: &[Conversion]) -> Option<String> {
     (!unknown.is_empty()).then(|| {
         format!(
             "whether [{}] are empty (volume-nocopy) is decided at execute: the probe runs as \
-             root, for an admin caller only",
+             root, and the root path could not be reached now",
             unknown.join(", ")
         )
     })
@@ -1665,11 +1642,9 @@ fn execution_plan<A: Serialize>(
     ))
 }
 
-/// Inspect `name` (S13: refusing an id-prefix match) and its images.
-/// `probe_empty` runs the root emptiness probe of its anonymous volumes;
-/// only an admin caller may reach root, so a dry run by anyone else leaves
-/// them in `empty_unknown`.
-async fn snapshot(name: &str, probe_empty: bool) -> Result<Snapshot> {
+/// Inspect `name` (S13: refusing an id-prefix match) and its images, and
+/// probe its anonymous volumes for emptiness through the root path.
+async fn snapshot(name: &str) -> Result<Snapshot> {
     let (container, container_raw) = host::inspect_container_raw(name).await?;
     if container.short_name() != name {
         bail!(
@@ -1706,16 +1681,23 @@ async fn snapshot(name: &str, probe_empty: bool) -> Result<Snapshot> {
         if let Ok(v) = host::inspect_volume(&new).await {
             conversion_targets.insert(new, v);
         }
-        if !probe_empty {
-            empty_unknown.insert(old.clone());
-        } else if let Some(r) = &runner
-            && r.run(&PrivilegedOp::VolumeEmpty {
-                volume: old.clone(),
-            })
-            .await
-            .is_ok_and(|e| e == privileged::VOLUME_EMPTY)
-        {
-            empty_volumes.insert(old.clone());
+        let probe = match &runner {
+            Some(r) => r
+                .run(&PrivilegedOp::VolumeEmpty {
+                    volume: old.clone(),
+                })
+                .await
+                .ok(),
+            None => None,
+        };
+        match probe.as_deref() {
+            Some(privileged::VOLUME_EMPTY) => {
+                empty_volumes.insert(old.clone());
+            }
+            Some(_) => {}
+            None => {
+                empty_unknown.insert(old.clone());
+            }
         }
     }
     let compose_file = container
@@ -1884,14 +1866,10 @@ async fn unraid_docker_set_icon(
     validate_name("container name", &args.name)?;
     validate_name("repo", &args.repo)?;
     let base = icon_base(args.icon_base.clone())?;
-    let admin = authorize_execute(TOOL, ctx.caller().as_ref());
-    let is_admin = admin.is_ok();
-    if args.execute {
-        admin?;
-    }
+    require_admin(TOOL, ctx.caller().as_ref())?;
     let name = args.name.as_str();
     let path = template::template_path(name);
-    let s = snapshot(name, is_admin).await?;
+    let s = snapshot(name).await?;
     let current = s.existing_template.clone().ok_or_else(|| {
         anyhow!("{name} has no Unraid template at {path}; adopt it with unraid.docker.adopt")
     })?;
@@ -1917,7 +1895,7 @@ async fn unraid_docker_set_icon(
         && patch_intended.is_empty()
         && s.container.label(ICON_LABEL) == Some(url.as_str());
     let runner = privileged::runner();
-    blockers.extend(root_path_blocker(runner.as_deref(), is_admin).await);
+    blockers.extend(root_path_blocker(runner.as_deref()).await);
     let (rendered_command, rendered, deltas) = match host::render_command(&xml).await {
         Ok(cmd) => {
             let (got, d) = fidelity(
@@ -1980,7 +1958,6 @@ async fn unraid_docker_set_icon(
                     .map(|n| format!("{}: {n}", template::template_path(name))),
             )
             .chain(unchanged.then(|| "nothing to apply".to_string()))
-            .chain((!is_admin).then(|| ROOT_UNCHECKED_NOTE.to_string()))
             .chain(nocopy_note(&s, &conversions))
             .collect(),
         plan: None,
@@ -2138,13 +2115,9 @@ async fn unraid_docker_adopt(args: UnraidDockerAdoptArgs, ctx: &ToolCtx) -> Resu
         validate_name("repo", r)?;
     }
     let base = icon_base(args.icon_base.clone())?;
-    let admin = authorize_execute(TOOL, ctx.caller().as_ref());
-    let is_admin = admin.is_ok();
-    if args.execute {
-        admin?;
-    }
+    require_admin(TOOL, ctx.caller().as_ref())?;
     let name = args.name.as_str();
-    let s = snapshot(name, is_admin).await?;
+    let s = snapshot(name).await?;
     let mut plan = plan_adopt(
         &s,
         &AdoptOpts {
@@ -2157,7 +2130,7 @@ async fn unraid_docker_adopt(args: UnraidDockerAdoptArgs, ctx: &ToolCtx) -> Resu
 
     let mut blockers = plan.blockers.clone();
     let runner = privileged::runner();
-    blockers.extend(root_path_blocker(runner.as_deref(), is_admin).await);
+    blockers.extend(root_path_blocker(runner.as_deref()).await);
     for m in &plan.migrations {
         if host::is_nonempty_dir(Path::new(&m.to)) {
             blockers.push(format!("{} already has content", m.to));
@@ -2210,9 +2183,6 @@ async fn unraid_docker_adopt(args: UnraidDockerAdoptArgs, ctx: &ToolCtx) -> Resu
     ));
     if let Some(r) = &runner {
         notes.push(format!("root path: {}", r.kind()));
-    }
-    if !is_admin {
-        notes.push(ROOT_UNCHECKED_NOTE.to_string());
     }
     notes.extend(nocopy_note(&s, &plan.conversions));
     let ready = blockers.is_empty() && fidelity_diff.is_empty() && rendered.is_some();

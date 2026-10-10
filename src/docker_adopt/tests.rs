@@ -1072,17 +1072,11 @@ impl PrivilegedRunner for FakeRunner {
 
 #[tokio::test]
 async fn dry_run_pings_the_root_path() {
-    assert!(
-        root_path_blocker(Some(&FakeRunner(true)), true)
-            .await
-            .is_none()
-    );
-    let b = root_path_blocker(Some(&FakeRunner(false)), true)
-        .await
-        .unwrap();
+    assert!(root_path_blocker(Some(&FakeRunner(true))).await.is_none());
+    let b = root_path_blocker(Some(&FakeRunner(false))).await.unwrap();
     assert!(b.contains("failed a ping") && b.contains("orca#762"), "{b}");
     assert!(b.contains("password is required"), "{b}");
-    let b = root_path_blocker(None, true).await.unwrap();
+    let b = root_path_blocker(None).await.unwrap();
     assert!(b.contains("orca#762"), "{b}");
 }
 
@@ -1099,13 +1093,11 @@ impl PrivilegedRunner for CountingRunner {
 }
 
 #[tokio::test]
-async fn a_non_admin_dry_run_never_reaches_root() {
+async fn the_root_check_pings_exactly_once() {
     let r = CountingRunner(Default::default());
-    assert!(root_path_blocker(Some(&r), false).await.is_none());
-    assert_eq!(r.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert!(root_path_blocker(None, false).await.is_some());
-    assert!(root_path_blocker(Some(&r), true).await.is_none());
+    assert!(root_path_blocker(Some(&r)).await.is_none());
     assert_eq!(r.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(root_path_blocker(None).await.is_some());
 }
 
 #[tokio::test]
@@ -1225,16 +1217,23 @@ fn names_are_validated() {
 }
 
 #[test]
-fn execute_requires_an_admin_caller() {
-    let caller = |role: &str| CallerIdentity {
-        user_id: "1".into(),
-        username: "u".into(),
-        role: role.into(),
-        can_mutate: true,
-    };
-    assert!(authorize_execute("t", None).is_err());
-    assert!(authorize_execute("t", Some(&caller("read"))).is_err());
-    assert!(authorize_execute("t", Some(&caller("admin"))).is_ok());
+fn dry_runs_require_an_admin_caller() {
+    for role in [Some("read"), None] {
+        let ctx = crate::authz::test_ctx(role);
+        let icon = UnraidDockerSetIconArgs {
+            name: "pbs".into(),
+            repo: "pbs".into(),
+            ..Default::default()
+        };
+        let e = plugin_toolkit::reactor::block_on(unraid_docker_set_icon(icon, &ctx)).unwrap_err();
+        assert!(e.to_string().contains("admin"), "{e}");
+        let adopt = UnraidDockerAdoptArgs {
+            name: "pbs".into(),
+            ..Default::default()
+        };
+        let e = plugin_toolkit::reactor::block_on(unraid_docker_adopt(adopt, &ctx)).unwrap_err();
+        assert!(e.to_string().contains("admin"), "{e}");
+    }
 }
 
 #[test]
