@@ -2,7 +2,8 @@
 //! through the Unraid GraphQL `parityCheck { ... }` mutations.
 //!
 //! Pausing is the immediate relief when a check starves share I/O (see the
-//! `parity-io-starvation` finding). Execute-gated: dry-run by default.
+//! `parity-io-starvation` finding). Dry-run by default, admin required for
+//! both (see [`crate::authz`]).
 //! `start` is a read-only check; writing parity corrections is the separate
 //! `start_correcting` action, so an invalid action/flag combination cannot be
 //! expressed and is rejected when the arguments are parsed, dry run included.
@@ -11,6 +12,7 @@ use plugin_toolkit::clap;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{Value, json};
 
+use crate::authz::require_admin;
 use crate::tools::surface_client;
 
 #[derive(
@@ -77,6 +79,10 @@ pub struct UnraidParityControlArgs {
     #[arg(long)]
     #[serde(default)]
     pub endpoint: Option<String>,
+    /// Apply the change. Without it the call only reports what it would do.
+    #[arg(long, default_value_t = false)]
+    #[serde(default)]
+    pub execute: bool,
 }
 
 #[orca_struct]
@@ -84,31 +90,43 @@ pub struct UnraidParityControlArgs {
 #[serde(rename_all = "camelCase")]
 pub struct ParityControlOutput {
     pub action: ParityAction,
-    /// The mutation's JSON result as returned by Unraid.
+    /// Dry run: the variables that would be sent. Executed: the mutation's
+    /// JSON result as returned by Unraid.
     pub result: Value,
+    pub executed: bool,
 }
 
-/// Control a parity check. Dry-run unless `execute: true`.
+/// Control a parity check. Dry-run unless `execute: true`; admin is required
+/// for both.
 #[orca_tool(
     domain = "unraid",
     verb = "parity.control",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    execute_gated = false
 )]
 async fn unraid_parity_control(
     args: UnraidParityControlArgs,
-    _ctx: &ToolCtx,
+    ctx: &ToolCtx,
 ) -> Result<ParityControlOutput> {
+    require_admin("unraid.parity.control", ctx.caller().as_ref())?;
     let action = args.action.ok_or_else(|| {
         anyhow!("`action` is required: start, start_correcting, pause, resume or cancel")
     })?;
     let (doc, vars) = request(action);
+    if !args.execute {
+        return Ok(ParityControlOutput {
+            action,
+            result: vars,
+            executed: false,
+        });
+    }
     let client = surface_client(args.endpoint, None, None, None).await?;
     let data = client.mutate_raw(&doc, vars).await?;
     Ok(ParityControlOutput {
         result: data["parityCheck"][action.field()].clone(),
         action,
+        executed: true,
     })
 }
 
@@ -164,5 +182,31 @@ mod tests {
             from_value(json!({"action": "start_correcting"})).unwrap();
         assert_eq!(ok.action, Some(ParityAction::StartCorrecting));
         assert!(from_value::<UnraidParityControlArgs>(json!({"action": "stop"})).is_err());
+    }
+
+    #[test]
+    fn dry_run_requires_admin_then_plans_without_sending() {
+        let args = || UnraidParityControlArgs {
+            action: Some(ParityAction::Pause),
+            endpoint: None,
+            execute: false,
+        };
+        for role in [Some("user"), None] {
+            let ctx = crate::authz::test_ctx(role);
+            let e =
+                plugin_toolkit::reactor::block_on(unraid_parity_control(args(), &ctx)).unwrap_err();
+            assert!(e.to_string().contains("unraid.parity.control: "), "{e}");
+        }
+        let ctx = crate::authz::test_ctx(Some("admin"));
+        let out = plugin_toolkit::reactor::block_on(unraid_parity_control(args(), &ctx)).unwrap();
+        assert!(!out.executed);
+        let mut missing = args();
+        missing.action = None;
+        let e =
+            plugin_toolkit::reactor::block_on(unraid_parity_control(missing, &ctx)).unwrap_err();
+        assert!(
+            e.to_string().contains("`action` is required"),
+            "caught in the dry run"
+        );
     }
 }
