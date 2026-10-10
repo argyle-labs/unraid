@@ -3,6 +3,8 @@
 //!
 //! Identity (`name`/`comment`/`sysModel`) can only change while the array is
 //! STOPPED; that is checked live before the mutation and refused otherwise.
+//! The identity mutation sets all three fields at once, so fields not given
+//! are filled from the current values rather than sent as null.
 //! Time settings (timezone, NTP) have no precondition. Execute-gated: dry-run
 //! by default. Mutation documents stay out of `queries/`, where every operation
 //! auto-surfaces as an ungated tool.
@@ -10,10 +12,13 @@
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{Map, Value, json};
 
+use crate::generated::v7_3_1::array_status::ArrayState;
 use crate::tools::surface_client;
 
 const IDENTITY_DOC: &str = "mutation SetIdentity($name: String!, $comment: String, $sysModel: String) \
      { updateServerIdentity(name: $name, comment: $comment, sysModel: $sysModel) { name comment } }";
+
+const CURRENT_IDENTITY_DOC: &str = "query CurrentIdentity { vars { name comment sysModel } }";
 
 const TIME_DOC: &str = "mutation SetTime($input: UpdateSystemTimeInput!) \
      { updateSystemTime(input: $input) { timeZone useNtp ntpServers } }";
@@ -21,8 +26,7 @@ const TIME_DOC: &str = "mutation SetTime($input: UpdateSystemTimeInput!) \
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidHostSettingsSetArgs {
-    /// Server name. Required when `comment` or `sysModel` is set, since the API
-    /// takes all identity fields in one call. Needs the array stopped.
+    /// Server name. Needs the array stopped.
     #[arg(long)]
     #[serde(default)]
     pub name: Option<String>,
@@ -51,21 +55,32 @@ pub struct UnraidHostSettingsSetArgs {
     pub endpoint: Option<String>,
 }
 
+/// Requested identity fields; `None` keeps the current value.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct IdentityChange {
+    pub name: Option<String>,
+    pub comment: Option<String>,
+    pub sys_model: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Plan {
-    /// Variables for [`IDENTITY_DOC`].
-    pub identity: Option<Value>,
+    pub identity: Option<IdentityChange>,
     /// `input` for [`TIME_DOC`].
     pub time: Option<Value>,
 }
 
 pub(crate) fn plan(a: &UnraidHostSettingsSetArgs) -> Result<Plan> {
-    let identity = match (&a.name, a.comment.is_some() || a.sys_model.is_some()) {
-        (Some(n), _) if n.trim().is_empty() => bail!("`name` must not be blank"),
-        (Some(n), _) => Some(json!({ "name": n, "comment": a.comment, "sysModel": a.sys_model })),
-        (None, true) => bail!("`name` is required with `comment`/`sysModel`"),
-        (None, false) => None,
-    };
+    if a.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
+        bail!("`name` must not be blank");
+    }
+    let identity = (a.name.is_some() || a.comment.is_some() || a.sys_model.is_some()).then(|| {
+        IdentityChange {
+            name: a.name.clone(),
+            comment: a.comment.clone(),
+            sys_model: a.sys_model.clone(),
+        }
+    });
     let mut t = Map::new();
     if let Some(tz) = &a.time_zone {
         if tz.trim().is_empty() || tz.contains(char::is_whitespace) {
@@ -89,14 +104,30 @@ pub(crate) fn plan(a: &UnraidHostSettingsSetArgs) -> Result<Plan> {
     Ok(Plan { identity, time })
 }
 
+/// [`IDENTITY_DOC`] variables: requested fields over the current `vars`.
+pub(crate) fn identity_vars(change: &IdentityChange, current: &Value) -> Result<Value> {
+    let cur = |k: &str| current["vars"][k].as_str().map(str::to_string);
+    let name = change
+        .name
+        .clone()
+        .or_else(|| cur("name"))
+        .filter(|n| !n.trim().is_empty())
+        .ok_or_else(|| anyhow!("current server name is unknown; pass `name`"))?;
+    Ok(json!({
+        "name": name,
+        "comment": change.comment.clone().or_else(|| cur("comment")).unwrap_or_default(),
+        "sysModel": change.sys_model.clone().or_else(|| cur("sysModel")).unwrap_or_default(),
+    }))
+}
+
 /// Identity changes need the array stopped.
-pub(crate) fn identity_allowed(array_state: &str) -> Result<()> {
-    if array_state == "STOPPED" {
+pub(crate) fn identity_allowed(state: &ArrayState) -> Result<()> {
+    if matches!(state, ArrayState::STOPPED) {
         Ok(())
     } else {
         bail!(
-            "server identity can only change with the array stopped (it is {array_state}); stop \
-             the array first"
+            "server identity can only change with the array stopped (it is {state:?}); stop the \
+             array first"
         )
     }
 }
@@ -109,6 +140,19 @@ pub struct HostSettingsSetOutput {
     pub identity: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<Value>,
+}
+
+/// The time result, or an error that says whether identity was already applied.
+pub(crate) fn partial_apply(
+    identity: &Option<Value>,
+    time: std::result::Result<Value, crate::UnraidError>,
+) -> Result<Value> {
+    time.map_err(|e| match identity {
+        Some(applied) => anyhow!(
+            "PARTIAL APPLY: identity was changed ({applied}) but the time settings failed: {e}"
+        ),
+        None => anyhow!("time settings failed: {e}"),
+    })
 }
 
 /// Change server identity and/or time settings. Dry-run unless `execute: true`.
@@ -129,17 +173,15 @@ async fn unraid_host_settings_set(
         identity: None,
         time: None,
     };
-    if let Some(vars) = p.identity {
-        let state = format!("{:?}", client.array().await?.array.state);
-        identity_allowed(&state)?;
+    if let Some(change) = &p.identity {
+        identity_allowed(&client.array().await?.array.state)?;
+        let current = client.mutate_raw(CURRENT_IDENTITY_DOC, json!({})).await?;
+        let vars = identity_vars(change, &current)?;
         out.identity = Some(client.mutate_raw(IDENTITY_DOC, vars).await?);
     }
     if let Some(input) = p.time {
-        out.time = Some(
-            client
-                .mutate_raw(TIME_DOC, json!({ "input": input }))
-                .await?,
-        );
+        let res = client.mutate_raw(TIME_DOC, json!({ "input": input })).await;
+        out.time = Some(partial_apply(&out.identity, res)?);
     }
     Ok(out)
 }
@@ -175,23 +217,57 @@ mod tests {
     }
 
     #[test]
-    fn identity_needs_a_name() {
-        let mut a = args();
-        a.comment = Some("media".into());
-        assert!(
-            plan(&a)
-                .unwrap_err()
-                .to_string()
-                .contains("`name` is required")
-        );
-        a.name = Some("willow".into());
-        let p = plan(&a).unwrap();
+    fn unspecified_identity_fields_come_from_current_values() {
+        let current = json!({"vars": {"name": "willow", "comment": "media", "sysModel": "N2"}});
+        let only_name = IdentityChange {
+            name: Some("thor".into()),
+            ..Default::default()
+        };
         assert_eq!(
-            p.identity.unwrap(),
-            json!({"name": "willow", "comment": "media", "sysModel": null})
+            identity_vars(&only_name, &current).unwrap(),
+            json!({"name": "thor", "comment": "media", "sysModel": "N2"})
         );
+        let only_comment = IdentityChange {
+            comment: Some("x".into()),
+            ..Default::default()
+        };
+        let v = identity_vars(&only_comment, &current).unwrap();
+        assert_eq!(
+            v,
+            json!({"name": "willow", "comment": "x", "sysModel": "N2"})
+        );
+        assert!(
+            v.as_object().unwrap().values().all(|x| !x.is_null()),
+            "never sends null"
+        );
+    }
+
+    #[test]
+    fn missing_current_values_never_become_null() {
+        let v = identity_vars(
+            &IdentityChange {
+                name: Some("thor".into()),
+                ..Default::default()
+            },
+            &json!({"vars": {"name": "willow", "comment": null}}),
+        )
+        .unwrap();
+        assert_eq!(v, json!({"name": "thor", "comment": "", "sysModel": ""}));
+        let e = identity_vars(&IdentityChange::default(), &json!({})).unwrap_err();
+        assert!(e.to_string().contains("pass `name`"));
+    }
+
+    #[test]
+    fn blank_name_is_refused() {
+        let mut a = args();
         a.name = Some(" ".into());
         assert!(plan(&a).is_err());
+        a.name = None;
+        a.comment = Some("c".into());
+        assert!(
+            plan(&a).unwrap().identity.is_some(),
+            "name no longer required"
+        );
     }
 
     #[test]
@@ -212,9 +288,33 @@ mod tests {
 
     #[test]
     fn identity_requires_a_stopped_array() {
-        assert!(identity_allowed("STOPPED").is_ok());
-        let e = identity_allowed("STARTED").unwrap_err().to_string();
+        assert!(identity_allowed(&ArrayState::STOPPED).is_ok());
+        let e = identity_allowed(&ArrayState::STARTED)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("array stopped") && e.contains("STARTED"));
+        assert!(identity_allowed(&ArrayState::Other("STOPPED ".into())).is_err());
+    }
+
+    #[test]
+    fn time_failure_after_identity_reports_partial_apply() {
+        let err = || {
+            Err(crate::UnraidError::GraphQl(
+                plugin_toolkit::graphql::GraphQlErrors::ServerErrors {
+                    summary: "boom".into(),
+                    response: Box::new(plugin_toolkit::serde_json::from_value(json!({})).unwrap()),
+                },
+            ))
+        };
+        let e = partial_apply(&Some(json!({"name": "thor"})), err()).unwrap_err();
+        assert!(
+            e.to_string()
+                .starts_with("PARTIAL APPLY: identity was changed")
+        );
+        assert!(e.to_string().contains("boom"));
+        let e = partial_apply(&None, err()).unwrap_err();
+        assert!(!e.to_string().contains("PARTIAL"));
+        assert_eq!(partial_apply(&None, Ok(json!(1))).unwrap(), json!(1));
     }
 
     #[test]
@@ -227,7 +327,11 @@ mod tests {
         ] {
             assert!(schema.contains(&format!("\"{f}\"")), "{f}");
         }
+        for f in ["\"sysModel\"", "\"comment\""] {
+            assert!(schema.contains(f), "{f}");
+        }
         assert!(IDENTITY_DOC.contains("updateServerIdentity"));
+        assert!(CURRENT_IDENTITY_DOC.contains("vars { name comment sysModel }"));
         assert!(TIME_DOC.contains("UpdateSystemTimeInput!"));
     }
 }
