@@ -67,6 +67,10 @@ pub enum PrivilegedOp {
         name: String,
         on: bool,
     },
+    /// Read a libvirt VM's domain XML; changes nothing.
+    ReadVmXml {
+        name: String,
+    },
     Rebuild {
         name: String,
     },
@@ -669,6 +673,13 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
             let change = crate::vm_autostart::plan(dir, name, *on)?;
             crate::vm_autostart::apply(dir, name, change)?;
             Ok(format!("{change:?}").to_lowercase())
+        }
+        PrivilegedOp::ReadVmXml { name } => {
+            crate::vm_autostart::validate_vm_name(name)?;
+            let path = Path::new(crate::vm_autostart::QEMU_DIR).join(format!("{name}.xml"));
+            safefs::read_file(&path)?
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .ok_or_else(|| anyhow!("no VM definition {}", path.display()))
         }
         PrivilegedOp::Rebuild { name } => {
             validate_name("container name", name)?;
