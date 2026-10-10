@@ -21,6 +21,8 @@ const IDENTITY_DOC: &str = "mutation SetIdentity($name: String!, $comment: Strin
 
 const CURRENT_IDENTITY_DOC: &str = "query CurrentIdentity { vars { name comment sysModel } }";
 
+const CURRENT_TIME_DOC: &str = "query CurrentTime { systemTime { timeZone useNtp ntpServers } }";
+
 const TIME_DOC: &str = "mutation SetTime($input: UpdateSystemTimeInput!) \
      { updateSystemTime(input: $input) { timeZone useNtp ntpServers } }";
 
@@ -125,6 +127,23 @@ pub(crate) fn identity_vars(change: &IdentityChange, current: &Value) -> Result<
     }))
 }
 
+/// `updateSystemTime` input with omitted fields filled from the current
+/// `systemTime`. The schema does not say whether an omitted field is kept or
+/// reset, so every field is always sent.
+pub(crate) fn time_input(requested: &Value, current: &Value) -> Result<Value> {
+    let cur = &current["systemTime"];
+    let mut out = Map::new();
+    for k in ["timeZone", "useNtp", "ntpServers"] {
+        let v = match requested.get(k) {
+            Some(v) => v.clone(),
+            None if !cur[k].is_null() => cur[k].clone(),
+            None => bail!("current {k} is unknown; pass it explicitly"),
+        };
+        out.insert(k.into(), v);
+    }
+    Ok(Value::Object(out))
+}
+
 /// Identity changes need the array stopped.
 pub(crate) fn identity_allowed(state: &ArrayState) -> Result<()> {
     if matches!(state, ArrayState::STOPPED) {
@@ -192,10 +211,17 @@ async fn unraid_host_settings_set(
         }
         None => None,
     };
+    let time = match &p.time {
+        Some(req) => {
+            let current = client.mutate_raw(CURRENT_TIME_DOC, json!({})).await?;
+            Some(time_input(req, &current)?)
+        }
+        None => None,
+    };
     if !args.execute {
         return Ok(HostSettingsSetOutput {
             identity: identity_vars,
-            time: p.time,
+            time,
             blockers,
             executed: false,
         });
@@ -212,7 +238,7 @@ async fn unraid_host_settings_set(
     if let Some(vars) = identity_vars {
         out.identity = Some(client.mutate_raw(IDENTITY_DOC, vars).await?);
     }
-    if let Some(input) = p.time {
+    if let Some(input) = time {
         let res = client.mutate_raw(TIME_DOC, json!({ "input": input })).await;
         out.time = Some(partial_apply(&out.identity, res)?);
     }
@@ -379,5 +405,19 @@ mod tests {
         assert!(IDENTITY_DOC.contains("updateServerIdentity"));
         assert!(CURRENT_IDENTITY_DOC.contains("vars { name comment sysModel }"));
         assert!(TIME_DOC.contains("UpdateSystemTimeInput!"));
+    }
+
+    #[test]
+    fn omitted_time_fields_are_filled_from_current() {
+        let current = json!({"systemTime": {
+            "timeZone": "America/Denver", "useNtp": true, "ntpServers": ["a", "b", "", ""]
+        }});
+        assert_eq!(
+            time_input(&json!({"timeZone": "UTC"}), &current).unwrap(),
+            json!({"timeZone": "UTC", "useNtp": true, "ntpServers": ["a", "b", "", ""]})
+        );
+        let e = time_input(&json!({"useNtp": false}), &json!({"systemTime": {}})).unwrap_err();
+        assert!(e.to_string().contains("current timeZone is unknown"));
+        assert!(CURRENT_TIME_DOC.contains("systemTime { timeZone useNtp ntpServers }"));
     }
 }
