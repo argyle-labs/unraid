@@ -3,7 +3,8 @@
 //! The Unraid GraphQL API has no autostart mutation, so this edits what
 //! `virsh autostart` edits: the `autostart/<name>.xml` symlink to the domain
 //! XML. libvirtd reads it when it starts, so the change applies from the next
-//! VM Manager / host start. Execute-gated (dry-run by default). The plugin
+//! VM Manager / host start. Dry-run by default, admin required for both (see
+//! [`crate::authz`]). The plugin
 //! runs unprivileged, so the write goes through the privileged seam as
 //! [`PrivilegedOp::SetVmAutostart`].
 
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use plugin_toolkit::prelude::*;
 
+use crate::authz::require_admin;
 use crate::docker_adopt::privileged::{self, PrivilegedOp};
 use crate::libvirt_stack::{LibvirtStack, probe};
 
@@ -80,6 +82,10 @@ pub struct UnraidVmAutostartArgs {
     /// Desired autostart state.
     #[arg(long)]
     pub enabled: bool,
+    /// Apply the change. Without it the call only reports what it would do.
+    #[arg(long, default_value_t = false)]
+    #[serde(default)]
+    pub execute: bool,
 }
 
 #[orca_struct]
@@ -90,25 +96,29 @@ pub struct VmAutostartOutput {
     pub enabled: bool,
     /// False when autostart was already in the requested state.
     pub changed: bool,
+    /// False for a dry run: `changed` is what would happen.
+    pub executed: bool,
 }
 
-/// Set a VM's autostart flag. Dry-run unless `execute: true`.
+/// Set a VM's autostart flag. Dry-run unless `execute: true`; admin is
+/// required for both.
 #[orca_tool(
     domain = "unraid",
     verb = "vm.autostart",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    execute_gated = false
 )]
 async fn unraid_vm_autostart(
     args: UnraidVmAutostartArgs,
-    _ctx: &ToolCtx,
+    ctx: &ToolCtx,
 ) -> Result<VmAutostartOutput> {
+    require_admin("unraid.vm.autostart", ctx.caller().as_ref())?;
     if probe("/proc", "/var/run/libvirt") == LibvirtStack::ImageNotMounted {
         bail!("libvirt.img is not mounted at /etc/libvirt: VM Manager is disabled");
     }
     let change = plan(Path::new(QEMU_DIR), &args.vm, args.enabled)?;
-    if change != Change::NoOp {
+    if args.execute && change != Change::NoOp {
         let runner =
             privileged::runner().ok_or_else(|| anyhow!(privileged::missing_runner_blocker()))?;
         runner
@@ -122,6 +132,7 @@ async fn unraid_vm_autostart(
         vm: args.vm,
         enabled: args.enabled,
         changed: change != Change::NoOp,
+        executed: args.execute,
     })
 }
 
@@ -184,5 +195,19 @@ mod tests {
         assert_eq!(v["op"], "set_vm_autostart");
         assert_eq!(v["payload"]["name"], "pbs");
         assert_eq!(v["payload"]["on"], true);
+    }
+
+    #[test]
+    fn dry_run_requires_admin() {
+        for role in [Some("user"), None] {
+            let args = UnraidVmAutostartArgs {
+                vm: "pbs".into(),
+                enabled: true,
+                execute: false,
+            };
+            let ctx = crate::authz::test_ctx(role);
+            let e = plugin_toolkit::reactor::block_on(unraid_vm_autostart(args, &ctx)).unwrap_err();
+            assert!(e.to_string().contains("unraid.vm.autostart: "), "{e}");
+        }
     }
 }
