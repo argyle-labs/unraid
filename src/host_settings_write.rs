@@ -5,13 +5,14 @@
 //! STOPPED; that is checked live before the mutation and refused otherwise.
 //! The identity mutation sets all three fields at once, so fields not given
 //! are filled from the current values rather than sent as null.
-//! Time settings (timezone, NTP) have no precondition. Execute-gated: dry-run
-//! by default. Mutation documents stay out of `queries/`, where every operation
+//! Time settings (timezone, NTP) have no precondition. Dry-run by default,
+//! admin required for both (see [`crate::authz`]). Mutation documents stay out of `queries/`, where every operation
 //! auto-surfaces as an ungated tool.
 
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{Map, Value, json};
 
+use crate::authz::require_admin;
 use crate::generated::v7_3_1::array_status::ArrayState;
 use crate::tools::surface_client;
 
@@ -53,6 +54,10 @@ pub struct UnraidHostSettingsSetArgs {
     #[arg(long)]
     #[serde(default)]
     pub endpoint: Option<String>,
+    /// Apply the change. Without it the call only reports what it would do.
+    #[arg(long, default_value_t = false)]
+    #[serde(default)]
+    pub execute: bool,
 }
 
 /// Requested identity fields; `None` keeps the current value.
@@ -136,10 +141,15 @@ pub(crate) fn identity_allowed(state: &ArrayState) -> Result<()> {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct HostSettingsSetOutput {
+    /// Dry run: the identity variables that would be sent. Executed: the result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<Value>,
+    /// Dry run: the time input that would be sent. Executed: the result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<Value>,
+    /// Why execute would be refused (e.g. the array is not stopped).
+    pub blockers: Vec<String>,
+    pub executed: bool,
 }
 
 /// The time result, or an error that says whether identity was already applied.
@@ -155,28 +165,51 @@ pub(crate) fn partial_apply(
     })
 }
 
-/// Change server identity and/or time settings. Dry-run unless `execute: true`.
+/// Change server identity and/or time settings. Dry-run unless `execute:
+/// true`; admin is required for both.
 #[orca_tool(
     domain = "unraid",
     verb = "host.settings.set",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    execute_gated = false
 )]
 async fn unraid_host_settings_set(
     args: UnraidHostSettingsSetArgs,
-    _ctx: &ToolCtx,
+    ctx: &ToolCtx,
 ) -> Result<HostSettingsSetOutput> {
+    require_admin("unraid.host.settings.set", ctx.caller().as_ref())?;
     let p = plan(&args)?;
     let client = surface_client(args.endpoint, None, None, None).await?;
+    let mut blockers = Vec::new();
+    let identity_vars = match &p.identity {
+        Some(change) => {
+            if let Err(e) = identity_allowed(&client.array().await?.array.state) {
+                blockers.push(e.to_string());
+            }
+            let current = client.mutate_raw(CURRENT_IDENTITY_DOC, json!({})).await?;
+            Some(identity_vars(change, &current)?)
+        }
+        None => None,
+    };
+    if !args.execute {
+        return Ok(HostSettingsSetOutput {
+            identity: identity_vars,
+            time: p.time,
+            blockers,
+            executed: false,
+        });
+    }
+    if let Some(b) = blockers.first() {
+        bail!("{b}");
+    }
     let mut out = HostSettingsSetOutput {
         identity: None,
         time: None,
+        blockers,
+        executed: true,
     };
-    if let Some(change) = &p.identity {
-        identity_allowed(&client.array().await?.array.state)?;
-        let current = client.mutate_raw(CURRENT_IDENTITY_DOC, json!({})).await?;
-        let vars = identity_vars(change, &current)?;
+    if let Some(vars) = identity_vars {
         out.identity = Some(client.mutate_raw(IDENTITY_DOC, vars).await?);
     }
     if let Some(input) = p.time {
@@ -199,6 +232,19 @@ mod tests {
             use_ntp: None,
             ntp_servers: None,
             endpoint: None,
+            execute: false,
+        }
+    }
+
+    #[test]
+    fn dry_run_requires_admin() {
+        for role in [Some("user"), None] {
+            let mut a = args();
+            a.time_zone = Some("UTC".into());
+            let ctx = crate::authz::test_ctx(role);
+            let e =
+                plugin_toolkit::reactor::block_on(unraid_host_settings_set(a, &ctx)).unwrap_err();
+            assert!(e.to_string().contains("unraid.host.settings.set: "), "{e}");
         }
     }
 
