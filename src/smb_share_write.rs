@@ -8,13 +8,15 @@
 //! fails, both files are put back as they were. A share with no live section
 //! is refused: rendering a whole section is Unraid's job.
 //!
-//! Execute-gated (dry-run by default). Both files are root-only, so the write
+//! Dry-run by default, admin required for both (see [`crate::authz`]). Both
+//! files are root-only, so the write
 //! runs as [`PrivilegedOp::SetSmbShare`], which re-validates everything.
 
 use std::path::Path;
 
 use plugin_toolkit::prelude::*;
 
+use crate::authz::require_admin;
 use crate::docker_adopt::privileged::{self, PrivilegedOp};
 use crate::docker_adopt::safefs;
 use crate::exports::UnraidExports;
@@ -282,6 +284,10 @@ pub struct UnraidSmbShareSetArgs {
     #[arg(long)]
     #[serde(default)]
     pub write_list: Vec<String>,
+    /// Apply the change. Without it the call only reports what it would do.
+    #[arg(long, default_value_t = false)]
+    #[serde(default)]
+    pub execute: bool,
 }
 
 #[orca_struct]
@@ -290,46 +296,58 @@ pub struct UnraidSmbShareSetArgs {
 pub struct SmbShareSetOutput {
     pub share: String,
     pub security: String,
-    /// The root side's report: the access lines now in the live section.
+    /// The access lines the live section gets.
+    pub access: Vec<String>,
+    /// The root side's report; empty for a dry run.
     pub applied: String,
+    pub executed: bool,
 }
 
-/// The privileged op for validated `args`.
-pub(crate) fn op_for(args: &UnraidSmbShareSetArgs) -> Result<PrivilegedOp> {
-    SmbShareRequest::new(
+/// The validated request and the privileged op that applies it.
+pub(crate) fn op_for(args: &UnraidSmbShareSetArgs) -> Result<(SmbShareRequest, PrivilegedOp)> {
+    let req = SmbShareRequest::new(
         &args.share,
         &args.security,
         &args.read_list,
         &args.write_list,
     )?;
-    Ok(PrivilegedOp::SetSmbShare {
+    let op = PrivilegedOp::SetSmbShare {
         share: args.share.clone(),
         security: args.security.clone(),
         read_list: args.read_list.clone(),
         write_list: args.write_list.clone(),
-    })
+    };
+    Ok((req, op))
 }
 
-/// Set an SMB share's security and user lists. Dry-run unless `execute: true`.
+/// Set an SMB share's security and user lists. Dry-run unless `execute:
+/// true`; admin is required for both.
 #[orca_tool(
     domain = "unraid",
     verb = "smb.share.set",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    execute_gated = false
 )]
 async fn unraid_smb_share_set(
     args: UnraidSmbShareSetArgs,
-    _ctx: &ToolCtx,
+    ctx: &ToolCtx,
 ) -> Result<SmbShareSetOutput> {
-    let op = op_for(&args)?;
-    let runner =
-        privileged::runner().ok_or_else(|| anyhow!(privileged::missing_runner_blocker()))?;
-    let applied = runner.run(&op).await?;
+    require_admin("unraid.smb.share.set", ctx.caller().as_ref())?;
+    let (req, op) = op_for(&args)?;
+    let applied = if args.execute {
+        let runner =
+            privileged::runner().ok_or_else(|| anyhow!(privileged::missing_runner_blocker()))?;
+        runner.run(&op).await?
+    } else {
+        String::new()
+    };
     Ok(SmbShareSetOutput {
         share: args.share,
         security: args.security,
+        access: req.access_lines(),
         applied,
+        executed: args.execute,
     })
 }
 
@@ -495,13 +513,35 @@ mod tests {
             security: sec.into(),
             read_list: s(r),
             write_list: vec![],
+            execute: false,
         };
         assert!(op_for(&args("../x", "public", &[])).is_err());
         assert!(op_for(&args("Data", "secure", &["a"])).is_err());
-        let op = op_for(&args("My Media", "private", &["a"])).unwrap();
+        let (_, op) = op_for(&args("My Media", "private", &["a"])).unwrap();
         let v = plugin_toolkit::serde_json::to_value(&op).unwrap();
         assert_eq!(v["op"], "set_smb_share");
         assert_eq!(v["payload"]["share"], "My Media");
         assert_eq!(v["payload"]["read_list"][0], "a");
+    }
+
+    #[test]
+    fn dry_run_requires_admin_then_reports_without_root() {
+        let args = || UnraidSmbShareSetArgs {
+            share: "Data".into(),
+            security: "secure".into(),
+            read_list: vec![],
+            write_list: s(&["scott"]),
+            execute: false,
+        };
+        for role in [Some("user"), None] {
+            let ctx = crate::authz::test_ctx(role);
+            let e =
+                plugin_toolkit::reactor::block_on(unraid_smb_share_set(args(), &ctx)).unwrap_err();
+            assert!(e.to_string().contains("unraid.smb.share.set: "), "{e}");
+        }
+        let ctx = crate::authz::test_ctx(Some("admin"));
+        let out = plugin_toolkit::reactor::block_on(unraid_smb_share_set(args(), &ctx)).unwrap();
+        assert!(!out.executed && out.applied.is_empty());
+        assert!(out.access.contains(&"write list = scott".to_string()));
     }
 }
