@@ -45,10 +45,20 @@ fn paths(qemu_dir: &Path, name: &str) -> (PathBuf, PathBuf) {
 pub(crate) fn plan(qemu_dir: &Path, name: &str, enabled: bool) -> Result<Change> {
     validate_vm_name(name)?;
     let (def, link) = paths(qemu_dir, name);
-    if !def.is_file() {
-        bail!("no VM definition {}", def.display());
+    match fs::metadata(&def) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => bail!("{} is not a file", def.display()),
+        Err(e) if e.kind() == ErrorKind::NotFound => bail!("no VM definition {}", def.display()),
+        Err(e) => bail!("cannot read {}: {e} (reading it needs root)", def.display()),
     }
-    let on = fs::symlink_metadata(&link).is_ok();
+    let on = match fs::symlink_metadata(&link) {
+        Ok(_) => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => bail!(
+            "cannot read {}: {e} (reading it needs root)",
+            link.display()
+        ),
+    };
     Ok(match (on, enabled) {
         (false, true) => Change::Create,
         (true, false) => Change::Remove,
@@ -209,5 +219,16 @@ mod tests {
             let e = plugin_toolkit::reactor::block_on(unraid_vm_autostart(args, &ctx)).unwrap_err();
             assert!(e.to_string().contains("unraid.vm.autostart: "), "{e}");
         }
+    }
+
+    #[test]
+    fn unreadable_definition_is_not_reported_as_missing() {
+        let r = qemu();
+        // A path through a file fails with ENOTDIR, not NotFound.
+        let e = plan(&r.path().join("Home Assistant.xml"), "x", true)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot read"), "{e}");
+        assert!(!e.contains("no VM definition"), "{e}");
     }
 }
