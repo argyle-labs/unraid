@@ -13,6 +13,7 @@ use std::path::Path;
 
 use plugin_toolkit::prelude::*;
 
+use crate::authz::require_admin;
 use crate::docker_adopt::privileged::{self, PrivilegedOp};
 use crate::libvirt_stack::{LibvirtStack, probe};
 use crate::schema_pull::sha256_hex;
@@ -131,7 +132,8 @@ pub(crate) fn entry(name: String, autostart: bool, raw: String, include_secrets:
 
 /// Export libvirt VM definitions with checksums. Read-only.
 #[orca_tool(domain = "unraid", verb = "vm.xml", role = "admin")]
-async fn unraid_vm_xml(args: UnraidVmXmlArgs, _ctx: &ToolCtx) -> Result<VmXmlOutput> {
+async fn unraid_vm_xml(args: UnraidVmXmlArgs, ctx: &ToolCtx) -> Result<VmXmlOutput> {
+    require_admin("unraid.vm.xml", ctx.caller().as_ref())?;
     if probe("/proc", "/var/run/libvirt") == LibvirtStack::ImageNotMounted {
         bail!("libvirt.img is not mounted at /etc/libvirt: VM Manager is disabled");
     }
@@ -232,5 +234,18 @@ mod tests {
             redact_passwords("passwd='open"),
             ("passwd='open".to_string(), false)
         );
+    }
+
+    #[test]
+    fn requires_admin_in_the_body() {
+        for role in [Some("user"), None] {
+            let args = UnraidVmXmlArgs {
+                vm: None,
+                include_secrets: false,
+            };
+            let ctx = crate::authz::test_ctx(role);
+            let e = plugin_toolkit::reactor::block_on(unraid_vm_xml(args, &ctx)).unwrap_err();
+            assert!(e.to_string().contains("unraid.vm.xml: "), "{e}");
+        }
     }
 }
