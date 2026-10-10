@@ -211,9 +211,16 @@ pub(crate) fn rewrite_section(conf: &str, share: &str, access: &[String]) -> Res
     Ok(s)
 }
 
+/// Permission bits of `path` (not following a symlink), to write it back with.
+fn file_mode(path: &Path) -> Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let m = std::fs::symlink_metadata(path).map_err(|e| anyhow!("stat {}: {e}", path.display()))?;
+    Ok(m.permissions().mode() & 0o7777)
+}
+
 /// Apply `req` to the cfg at `cfg` and the conf at `conf`, then `reload`.
-/// Nothing is written until both new contents are computed; a failed conf
-/// write or reload restores both files.
+/// Nothing is written until both new contents are computed; both files keep
+/// their modes; a failed conf write or reload restores both files.
 pub(crate) fn apply_in(
     cfg: &Path,
     conf: &Path,
@@ -229,21 +236,22 @@ pub(crate) fn apply_in(
     let access = req.access_lines();
     let new_conf = rewrite_section(&String::from_utf8_lossy(&old_conf), &req.share, &access)?;
 
-    safefs::replace_file(cfg, new_cfg.as_bytes(), 0o600)?;
+    let (cfg_mode, conf_mode) = (file_mode(cfg)?, file_mode(conf)?);
+    safefs::replace_file(cfg, new_cfg.as_bytes(), cfg_mode)?;
     let restore = |what: &str,
                    e: plugin_toolkit::anyhow::Error,
                    conf_too: bool|
      -> plugin_toolkit::anyhow::Error {
-        let mut undo = safefs::replace_file(cfg, &old_cfg, 0o600).err();
+        let mut undo = safefs::replace_file(cfg, &old_cfg, cfg_mode).err();
         if conf_too {
-            undo = undo.or(safefs::replace_file(conf, &old_conf, 0o644).err());
+            undo = undo.or(safefs::replace_file(conf, &old_conf, conf_mode).err());
         }
         match undo {
             None => anyhow!("{what} failed, both files restored: {e}"),
             Some(u) => anyhow!("{what} failed ({e}) AND the restore failed: {u}"),
         }
     };
-    if let Err(e) = safefs::replace_file(conf, new_conf.as_bytes(), 0o644) {
+    if let Err(e) = safefs::replace_file(conf, new_conf.as_bytes(), conf_mode) {
         return Err(restore("writing the smb conf", e, false));
     }
     if let Err(e) = reload() {
@@ -320,6 +328,20 @@ pub(crate) fn op_for(args: &UnraidSmbShareSetArgs) -> Result<(SmbShareRequest, P
     Ok((req, op))
 }
 
+/// Validate `args` and check the share has a section in the live table at
+/// `conf` (world-readable), so a missing section fails in the dry run rather
+/// than only once root runs the write.
+pub(crate) fn plan_in(
+    conf: &Path,
+    args: &UnraidSmbShareSetArgs,
+) -> Result<(SmbShareRequest, PrivilegedOp)> {
+    let (req, op) = op_for(args)?;
+    let text =
+        std::fs::read_to_string(conf).map_err(|e| anyhow!("read {}: {e}", conf.display()))?;
+    rewrite_section(&text, &req.share, &req.access_lines())?;
+    Ok((req, op))
+}
+
 /// Set an SMB share's security and user lists. Dry-run unless `execute:
 /// true`; admin is required for both.
 #[orca_tool(
@@ -334,7 +356,7 @@ async fn unraid_smb_share_set(
     ctx: &ToolCtx,
 ) -> Result<SmbShareSetOutput> {
     require_admin("unraid.smb.share.set", ctx.caller().as_ref())?;
-    let (req, op) = op_for(&args)?;
+    let (req, op) = plan_in(Path::new(SHARES_CONF), &args)?;
     let applied = if args.execute {
         let runner =
             privileged::runner().ok_or_else(|| anyhow!(privileged::missing_runner_blocker()))?;
@@ -525,23 +547,60 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_requires_admin_then_reports_without_root() {
-        let args = || UnraidSmbShareSetArgs {
-            share: "Data".into(),
+    fn dry_run_requires_admin() {
+        for role in [Some("user"), None] {
+            let args = UnraidSmbShareSetArgs {
+                share: "Data".into(),
+                security: "secure".into(),
+                read_list: vec![],
+                write_list: s(&["scott"]),
+                execute: false,
+            };
+            let ctx = crate::authz::test_ctx(role);
+            let e =
+                plugin_toolkit::reactor::block_on(unraid_smb_share_set(args, &ctx)).unwrap_err();
+            assert!(e.to_string().contains("unraid.smb.share.set: "), "{e}");
+        }
+    }
+
+    #[test]
+    fn dry_run_plan_checks_the_live_section() {
+        let f = fake();
+        let conf = f.path().join("smb-shares.conf");
+        let args = |share: &str| UnraidSmbShareSetArgs {
+            share: share.into(),
             security: "secure".into(),
             read_list: vec![],
             write_list: s(&["scott"]),
             execute: false,
         };
-        for role in [Some("user"), None] {
-            let ctx = crate::authz::test_ctx(role);
-            let e =
-                plugin_toolkit::reactor::block_on(unraid_smb_share_set(args(), &ctx)).unwrap_err();
-            assert!(e.to_string().contains("unraid.smb.share.set: "), "{e}");
-        }
-        let ctx = crate::authz::test_ctx(Some("admin"));
-        let out = plugin_toolkit::reactor::block_on(unraid_smb_share_set(args(), &ctx)).unwrap();
-        assert!(!out.executed && out.applied.is_empty());
-        assert!(out.access.contains(&"write list = scott".to_string()));
+        let (req, _) = plan_in(&conf, &args("Data")).unwrap();
+        assert!(
+            req.access_lines()
+                .contains(&"write list = scott".to_string())
+        );
+        let e = plan_in(&conf, &args("Backups")).unwrap_err().to_string();
+        assert!(e.contains("no section"), "{e}");
+    }
+
+    #[test]
+    fn file_modes_are_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fake();
+        let (cfg, conf) = (
+            f.path().join("shares/Data.cfg"),
+            f.path().join("smb-shares.conf"),
+        );
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o604)).unwrap();
+        apply_in(&cfg, &conf, &req("Data", "public", &[], &[]), &|| Ok(())).unwrap();
+        assert_eq!(
+            fs::metadata(&cfg).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+        assert_eq!(
+            fs::metadata(&conf).unwrap().permissions().mode() & 0o7777,
+            0o604
+        );
     }
 }
