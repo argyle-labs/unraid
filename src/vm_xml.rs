@@ -2,9 +2,9 @@
 //!
 //! VM definitions live in `libvirt.img`, outside the `unraid-config` backup,
 //! so this returns each definition with its checksum for orca to store.
-//! Admin-only. VNC/SPICE `passwd` attributes are replaced with [`REDACTED`]
-//! unless `includeSecrets` is set; a redacted export restores without its
-//! console password. Reads directly when permitted, otherwise through
+//! Admin-only. VNC/SPICE `passwd` attributes are always replaced with
+//! [`REDACTED`]: no secret is ever returned, so a restored VM needs its
+//! console password set again. Reads directly when permitted, otherwise through
 //! [`PrivilegedOp::ReadVmXml`]; changes nothing.
 
 use std::fs;
@@ -27,42 +27,48 @@ pub struct UnraidVmXmlArgs {
     #[arg(long)]
     #[serde(default)]
     pub vm: Option<String>,
-    /// Return console passwords verbatim instead of redacting them.
-    #[arg(long, default_value_t = false)]
-    #[serde(default)]
-    pub include_secrets: bool,
 }
 
 pub(crate) const REDACTED: &str = "REDACTED";
 
-/// Replace the value of every `passwd=` attribute (either quote style).
-/// Returns the new text and whether anything was replaced.
+/// Replace the value of every `passwd` attribute (`passwd='x'`,
+/// `passwd = "x"`, either quote, any spacing around `=`). Returns the new text
+/// and whether anything was replaced.
 pub(crate) fn redact_passwords(xml: &str) -> (String, bool) {
+    let b = xml.as_bytes();
     let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    let mut hit = false;
-    while let Some(i) = rest.find("passwd=") {
-        let (head, tail) = rest.split_at(i + "passwd=".len());
-        out.push_str(head);
-        let quote = tail.chars().next();
-        match quote.filter(|q| *q == '"' || *q == '\'') {
-            Some(q) => match tail[1..].find(q) {
-                Some(end) => {
-                    out.push(q);
-                    out.push_str(REDACTED);
-                    out.push(q);
-                    rest = &tail[end + 2..];
-                    hit = true;
-                }
-                None => {
-                    rest = tail;
-                    break;
-                }
-            },
-            None => rest = tail,
+    let (mut copied, mut i, mut hit) = (0, 0, false);
+    while let Some(off) = xml[i..].find("passwd") {
+        let start = i + off;
+        let mut j = start + "passwd".len();
+        i = j;
+        // Attribute name boundary: preceded by whitespace, not part of a word.
+        if start == 0 || !b[start - 1].is_ascii_whitespace() {
+            continue;
         }
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if b.get(j) != Some(&b'=') {
+            continue;
+        }
+        j += 1;
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let Some(&q) = b.get(j).filter(|c| **c == b'"' || **c == b'\'') else {
+            continue;
+        };
+        let Some(len) = xml[j + 1..].find(q as char) else {
+            break;
+        };
+        out.push_str(&xml[copied..=j]);
+        out.push_str(REDACTED);
+        copied = j + 1 + len;
+        i = copied + 1;
+        hit = true;
     }
-    out.push_str(rest);
+    out.push_str(&xml[copied..]);
     (out, hit)
 }
 
@@ -75,7 +81,7 @@ pub struct VmXml {
     pub xml: String,
     /// Hex sha256 of `xml` as returned, for checksum-verified backup.
     pub sha256: String,
-    /// True when console passwords in `xml` were replaced with [`REDACTED`].
+    /// True when `xml` had console passwords, now replaced with [`REDACTED`].
     pub redacted: bool,
 }
 
@@ -115,12 +121,8 @@ pub(crate) fn read_direct(qemu_dir: &str, name: &str) -> Result<Option<String>> 
     }
 }
 
-pub(crate) fn entry(name: String, autostart: bool, raw: String, include_secrets: bool) -> VmXml {
-    let (xml, redacted) = if include_secrets {
-        (raw, false)
-    } else {
-        redact_passwords(&raw)
-    };
+pub(crate) fn entry(name: String, autostart: bool, raw: String) -> VmXml {
+    let (xml, redacted) = redact_passwords(&raw);
     VmXml {
         sha256: sha256_hex(xml.as_bytes()),
         redacted,
@@ -149,7 +151,7 @@ async fn unraid_vm_xml(args: UnraidVmXmlArgs, ctx: &ToolCtx) -> Result<VmXmlOutp
                     .await?
             }
         };
-        vms.push(entry(name, autostart, xml, args.include_secrets));
+        vms.push(entry(name, autostart, xml));
     }
     Ok(VmXmlOutput { vms })
 }
@@ -183,7 +185,7 @@ mod tests {
     fn reads_and_checksums_definitions() {
         let r = qemu();
         let xml = read_direct(r.str(), "pbs").unwrap().unwrap();
-        let e = entry("pbs".into(), true, xml.clone(), false);
+        let e = entry("pbs".into(), true, xml.clone());
         assert_eq!(e.xml, "<domain><name>pbs</name></domain>");
         assert_eq!(e.sha256, sha256_hex(xml.as_bytes()));
         assert_eq!(e.sha256.len(), 64);
@@ -204,7 +206,7 @@ mod tests {
 
     #[test]
     fn console_passwords_are_redacted_by_default() {
-        let e = entry("ha".into(), false, GRAPHICS.into(), false);
+        let e = entry("ha".into(), false, GRAPHICS.into());
         assert!(e.redacted);
         assert!(!e.xml.contains("s3cret") && !e.xml.contains("p@ss"));
         assert!(e.xml.contains("passwd='REDACTED'"));
@@ -214,10 +216,16 @@ mod tests {
     }
 
     #[test]
-    fn include_secrets_returns_them_verbatim() {
-        let e = entry("ha".into(), false, GRAPHICS.into(), true);
-        assert!(!e.redacted);
-        assert_eq!(e.xml, GRAPHICS);
+    fn spaced_attributes_are_redacted_and_lookalikes_are_not() {
+        let (x, hit) = redact_passwords("<graphics passwd = 'a b' x='1'/><g passwd\n=\"c\"/>");
+        assert!(hit);
+        assert_eq!(
+            x,
+            "<graphics passwd = 'REDACTED' x='1'/><g passwd\n=\"REDACTED\"/>"
+        );
+        let (x, hit) = redact_passwords("<g mypasswd='keep' passwdx='keep'/>");
+        assert!(!hit);
+        assert!(x.contains("mypasswd='keep'") && x.contains("passwdx='keep'"));
     }
 
     #[test]
@@ -239,10 +247,7 @@ mod tests {
     #[test]
     fn requires_admin_in_the_body() {
         for role in [Some("user"), None] {
-            let args = UnraidVmXmlArgs {
-                vm: None,
-                include_secrets: false,
-            };
+            let args = UnraidVmXmlArgs { vm: None };
             let ctx = crate::authz::test_ctx(role);
             let e = plugin_toolkit::reactor::block_on(unraid_vm_xml(args, &ctx)).unwrap_err();
             assert!(e.to_string().contains("unraid.vm.xml: "), "{e}");
