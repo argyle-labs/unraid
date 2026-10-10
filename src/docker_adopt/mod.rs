@@ -825,7 +825,7 @@ pub struct Snapshot {
     /// The container's anonymous volumes the root path found empty.
     pub empty_volumes: BTreeSet<String>,
     /// Anonymous volumes whose emptiness could not be probed (no root path,
-    /// or the probe failed), so their `volume-nocopy` is decided at execute.
+    /// or the probe failed); converting them is blocked.
     pub empty_unknown: BTreeSet<String>,
     pub existing_template: Option<String>,
     /// `(file, <Name>)` of every template in templates-user.
@@ -1569,8 +1569,10 @@ pub fn label_writes(
         .collect()
 }
 
-/// The conversions whose `volume-nocopy` waits for execute, as a note.
-pub fn nocopy_note(s: &Snapshot, conversions: &[Conversion]) -> Option<String> {
+/// Blocker for conversions whose volume emptiness could not be probed.
+/// `volume-nocopy` depends on it, so guessing either way could copy image
+/// content over data or skip a needed copy-up.
+pub fn nocopy_blocker(s: &Snapshot, conversions: &[Conversion]) -> Option<String> {
     let unknown: Vec<&str> = conversions
         .iter()
         .filter(|c| s.empty_unknown.contains(&c.old))
@@ -1578,8 +1580,9 @@ pub fn nocopy_note(s: &Snapshot, conversions: &[Conversion]) -> Option<String> {
         .collect();
     (!unknown.is_empty()).then(|| {
         format!(
-            "whether [{}] are empty (volume-nocopy) is decided at execute: the probe runs as \
-             root, and the root path could not be reached now",
+            "cannot tell whether [{}] are empty, which decides volume-nocopy: the emptiness \
+             probe runs as root and could not run (no root path, or the probe failed). Fix the \
+             root path and retry",
             unknown.join(", ")
         )
     })
@@ -1896,6 +1899,7 @@ async fn unraid_docker_set_icon(
         && s.container.label(ICON_LABEL) == Some(url.as_str());
     let runner = privileged::runner();
     blockers.extend(root_path_blocker(runner.as_deref()).await);
+    blockers.extend(nocopy_blocker(&s, &conversions));
     let (rendered_command, rendered, deltas) = match host::render_command(&xml).await {
         Ok(cmd) => {
             let (got, d) = fidelity(
@@ -1958,7 +1962,6 @@ async fn unraid_docker_set_icon(
                     .map(|n| format!("{}: {n}", template::template_path(name))),
             )
             .chain(unchanged.then(|| "nothing to apply".to_string()))
-            .chain(nocopy_note(&s, &conversions))
             .collect(),
         plan: None,
         steps: Vec::new(),
@@ -2131,6 +2134,7 @@ async fn unraid_docker_adopt(args: UnraidDockerAdoptArgs, ctx: &ToolCtx) -> Resu
     let mut blockers = plan.blockers.clone();
     let runner = privileged::runner();
     blockers.extend(root_path_blocker(runner.as_deref()).await);
+    blockers.extend(nocopy_blocker(&s, &plan.conversions));
     for m in &plan.migrations {
         if host::is_nonempty_dir(Path::new(&m.to)) {
             blockers.push(format!("{} already has content", m.to));
@@ -2184,7 +2188,6 @@ async fn unraid_docker_adopt(args: UnraidDockerAdoptArgs, ctx: &ToolCtx) -> Resu
     if let Some(r) = &runner {
         notes.push(format!("root path: {}", r.kind()));
     }
-    notes.extend(nocopy_note(&s, &plan.conversions));
     let ready = blockers.is_empty() && fidelity_diff.is_empty() && rendered.is_some();
     let summary = if ready {
         format!(

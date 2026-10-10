@@ -2072,19 +2072,15 @@ async fn a_failed_removal_reports_the_volumes_already_removed() {
 }
 
 #[test]
-fn a_non_admin_dry_run_leaves_nocopy_to_execute() {
+fn unknown_volume_emptiness_blocks_the_conversion() {
     let mut f = pbs();
     let mut s = with_anonymous(&mut f);
     s.empty_unknown.insert(ANON.into());
     let plan = plan_adopt(&s, &opts(None, false));
-    assert!(!plan.conversions[0].nocopy);
-    let note = nocopy_note(&s, &plan.conversions).unwrap();
-    assert!(
-        note.contains(ANON) && note.contains("decided at execute"),
-        "{note}"
-    );
+    let b = nocopy_blocker(&s, &plan.conversions).unwrap();
+    assert!(b.contains(ANON) && b.contains("cannot tell whether"), "{b}");
     assert_eq!(
-        nocopy_note(&with_anonymous(&mut pbs()), &plan.conversions),
+        nocopy_blocker(&with_anonymous(&mut pbs()), &plan.conversions),
         None
     );
 }
