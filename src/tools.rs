@@ -133,7 +133,11 @@ pub struct UnraidSchemaOutput {
 /// live host and either pulls a fresh introspection (when `dir` set) or
 /// reports drift (when `check_drift` set).
 #[orca_tool(domain = "unraid", verb = "schema")]
-async fn unraid_schema(args: UnraidSchemaArgs, _ctx: &ToolCtx) -> Result<UnraidSchemaOutput> {
+async fn unraid_schema(args: UnraidSchemaArgs, ctx: &ToolCtx) -> Result<UnraidSchemaOutput> {
+    // Writing to a caller-chosen directory is admin-only; reads stay open.
+    if args.dir.is_some() {
+        crate::authz::require_admin("unraid.schema", ctx.caller().as_ref())?;
+    }
     let embedded_versions = crate::generated::SCHEMAS
         .iter()
         .map(|(v, _)| (*v).to_string())
@@ -243,7 +247,7 @@ mod tests {
             .mount(&server)
             .await;
         let tmp = tempfile::tempdir().unwrap();
-        let ctx = empty_ctx();
+        let ctx = crate::authz::test_ctx(Some("admin"));
         let out = unraid_schema(
             UnraidSchemaArgs {
                 from: Some(server.uri()),
@@ -346,7 +350,7 @@ mod tests {
 
     #[tokio::test]
     async fn check_drift_with_dir_errors() {
-        let ctx = empty_ctx();
+        let ctx = crate::authz::test_ctx(Some("admin"));
         let err = unraid_schema(
             UnraidSchemaArgs {
                 from: Some("http://srv".into()),
@@ -360,5 +364,29 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("mutually exclusive"));
+    }
+
+    #[tokio::test]
+    async fn writing_with_dir_requires_admin_reading_does_not() {
+        for role in [Some("user"), None] {
+            let ctx = crate::authz::test_ctx(role);
+            let err = unraid_schema(
+                UnraidSchemaArgs {
+                    from: Some("http://srv".into()),
+                    api_key: Some("tok".into()),
+                    dir: Some(PathBuf::from("/tmp")),
+                    ..Default::default()
+                },
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().starts_with("unraid.schema: "), "{err}");
+        }
+        let ctx = crate::authz::test_ctx(Some("user"));
+        let out = unraid_schema(UnraidSchemaArgs::default(), &ctx)
+            .await
+            .unwrap();
+        assert!(!out.embedded_versions.is_empty());
     }
 }

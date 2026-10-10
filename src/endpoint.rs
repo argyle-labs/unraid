@@ -18,6 +18,7 @@ use std::path::Path;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::secrets;
 
+use crate::authz::require_admin;
 use crate::{Config, PROVIDER};
 
 /// GraphQL front of the host this daemon runs on.
@@ -186,8 +187,9 @@ pub struct UnraidCreateOutput {
 
 /// Register an Unraid endpoint. The API key goes to the secrets domain, never
 /// the endpoint row.
-#[orca_tool(domain = "unraid", verb = "create")]
-async fn unraid_create(args: UnraidCreateArgs, _ctx: &ToolCtx) -> Result<UnraidCreateOutput> {
+#[orca_tool(domain = "unraid", verb = "create", role = "admin")]
+async fn unraid_create(args: UnraidCreateArgs, ctx: &ToolCtx) -> Result<UnraidCreateOutput> {
+    require_admin("unraid.create", ctx.caller().as_ref())?;
     validate_name(&args.name)?;
     if args.api_key.trim().is_empty() {
         bail!("api_key must not be empty");
@@ -238,8 +240,9 @@ pub struct UnraidUpdateOutput {
 }
 
 /// Patch an Unraid endpoint. `api_key` is written to the secrets domain.
-#[orca_tool(domain = "unraid", verb = "update")]
-async fn unraid_update(args: UnraidUpdateArgs, _ctx: &ToolCtx) -> Result<UnraidUpdateOutput> {
+#[orca_tool(domain = "unraid", verb = "update", role = "admin")]
+async fn unraid_update(args: UnraidUpdateArgs, ctx: &ToolCtx) -> Result<UnraidUpdateOutput> {
+    require_admin("unraid.update", ctx.caller().as_ref())?;
     validate_name(&args.name)?;
     if args.api_key.as_deref().is_some_and(|k| k.trim().is_empty()) {
         bail!("api_key must not be empty");
@@ -291,8 +294,9 @@ pub struct UnraidDeleteOutput {
 }
 
 /// Remove an Unraid endpoint and its stored API key.
-#[orca_tool(domain = "unraid", verb = "delete")]
-async fn unraid_delete(args: UnraidDeleteArgs, _ctx: &ToolCtx) -> Result<UnraidDeleteOutput> {
+#[orca_tool(domain = "unraid", verb = "delete", role = "admin")]
+async fn unraid_delete(args: UnraidDeleteArgs, ctx: &ToolCtx) -> Result<UnraidDeleteOutput> {
+    require_admin("unraid.delete", ctx.caller().as_ref())?;
     validate_name(&args.name)?;
     let changed = endpoint_db::remove(&args.name)?;
     let secret_removed = secrets::delete(&api_key_secret(&args.name))?;
@@ -396,8 +400,9 @@ mod tests {
             .unwrap()
     }
 
+    /// An admin caller: the endpoint verbs store API keys and need admin.
     fn ctx() -> ToolCtx {
-        ToolCtx::new(Arc::new(OrcaConfig {
+        let mut ctx = ToolCtx::new(Arc::new(OrcaConfig {
             anthropic_api_key: None,
             lmstudio_url: String::new(),
             ollama_url: String::new(),
@@ -409,7 +414,14 @@ mod tests {
             memory_root: PathBuf::from("/tmp"),
             db_path: PathBuf::from("/tmp/orca-unraid-endpoint-test.db"),
             ports: Default::default(),
-        }))
+        }));
+        ctx.set_caller(Some(plugin_toolkit::contract::CallerIdentity {
+            user_id: "1".into(),
+            username: "admin".into(),
+            role: "admin".into(),
+            can_mutate: true,
+        }));
+        ctx
     }
 
     /// A `var.ini` marking this host as Unraid, carrying `token` as its CSRF.
@@ -711,5 +723,36 @@ mod tests {
         assert_eq!(csrf_from_var_ini(ini).as_deref(), Some("ABC123"));
         assert_eq!(csrf_from_var_ini("csrf_token=\"\"\n"), None);
         assert_eq!(csrf_from_var_ini("NAME=\"tower\"\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod admin_tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_verbs_require_admin() {
+        for role in [Some("user"), None] {
+            let ctx = crate::authz::test_ctx(role);
+            let c = UnraidCreateArgs {
+                name: "x".into(),
+                api_key: "k".into(),
+                ..Default::default()
+            };
+            let u = UnraidUpdateArgs {
+                name: "x".into(),
+                ..Default::default()
+            };
+            let d = UnraidDeleteArgs { name: "x".into() };
+            let errs = [
+                plugin_toolkit::reactor::block_on(unraid_create(c, &ctx)).map(|_| ()),
+                plugin_toolkit::reactor::block_on(unraid_update(u, &ctx)).map(|_| ()),
+                plugin_toolkit::reactor::block_on(unraid_delete(d, &ctx)).map(|_| ()),
+            ];
+            for (e, v) in errs.into_iter().zip(["create", "update", "delete"]) {
+                let e = e.unwrap_err().to_string();
+                assert!(e.starts_with(&format!("unraid.{v}: ")), "{e}");
+            }
+        }
     }
 }
