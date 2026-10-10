@@ -3,31 +3,65 @@
 //!
 //! Pausing is the immediate relief when a check starves share I/O (see the
 //! `parity-io-starvation` finding). Execute-gated: dry-run by default.
-//! `start` defaults to a read-only check (`correct: false`); writing parity
-//! corrections must be asked for explicitly.
+//! `start` is a read-only check; writing parity corrections is the separate
+//! `start_correcting` action, so an invalid action/flag combination cannot be
+//! expressed and is rejected when the arguments are parsed, dry run included.
 
+use plugin_toolkit::clap;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{Value, json};
 
 use crate::tools::surface_client;
 
-const ACTIONS: &[&str] = &["start", "pause", "resume", "cancel"];
+#[derive(
+    clap::ValueEnum,
+    plugin_toolkit::serde::Serialize,
+    plugin_toolkit::serde::Deserialize,
+    plugin_toolkit::schemars::JsonSchema,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+)]
+#[serde(crate = "plugin_toolkit::serde", rename_all = "snake_case")]
+#[schemars(crate = "plugin_toolkit::schemars")]
+pub enum ParityAction {
+    /// Start a read-only parity check.
+    Start,
+    /// Start a check that writes corrections to parity.
+    StartCorrecting,
+    Pause,
+    Resume,
+    Cancel,
+}
+
+impl ParityAction {
+    /// The `ParityCheckMutations` field this action calls.
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::Start | Self::StartCorrecting => "start",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Cancel => "cancel",
+        }
+    }
+}
 
 /// GraphQL document and variables for `action`.
-pub(crate) fn request(action: &str, correct: bool) -> Result<(String, Value)> {
+pub(crate) fn request(action: ParityAction) -> (String, Value) {
     match action {
-        "start" => Ok((
+        ParityAction::Start | ParityAction::StartCorrecting => (
             "mutation ParityStart($correct: Boolean) { parityCheck { start(correct: $correct) } }"
                 .to_string(),
-            json!({ "correct": correct }),
-        )),
-        "pause" | "resume" | "cancel" => Ok((
-            format!("mutation ParityControl {{ parityCheck {{ {action} }} }}"),
+            json!({ "correct": action == ParityAction::StartCorrecting }),
+        ),
+        _ => (
+            format!(
+                "mutation ParityControl {{ parityCheck {{ {} }} }}",
+                action.field()
+            ),
             json!({}),
-        )),
-        _ => bail!(
-            "unknown action '{action}'; expected one of {}",
-            ACTIONS.join(", ")
         ),
     }
 }
@@ -35,13 +69,10 @@ pub(crate) fn request(action: &str, correct: bool) -> Result<(String, Value)> {
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidParityControlArgs {
-    /// start | pause | resume | cancel.
-    #[arg(long)]
-    pub action: String,
-    /// With `start`: write corrections to parity. Default false (check only).
-    #[arg(long, default_value_t = false)]
+    /// Required; `Option` only because args structs must be `Default`.
+    #[arg(long, value_enum)]
     #[serde(default)]
-    pub correct: bool,
+    pub action: Option<ParityAction>,
     /// Registered unraid endpoint; optional when exactly one is registered.
     #[arg(long)]
     #[serde(default)]
@@ -52,7 +83,7 @@ pub struct UnraidParityControlArgs {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ParityControlOutput {
-    pub action: String,
+    pub action: ParityAction,
     /// The mutation's JSON result as returned by Unraid.
     pub result: Value,
 }
@@ -69,21 +100,29 @@ async fn unraid_parity_control(
     args: UnraidParityControlArgs,
     _ctx: &ToolCtx,
 ) -> Result<ParityControlOutput> {
-    if args.correct && args.action != "start" {
-        bail!("`correct` only applies to `start`");
-    }
-    let (doc, vars) = request(&args.action, args.correct)?;
+    let action = args.action.ok_or_else(|| {
+        anyhow!("`action` is required: start, start_correcting, pause, resume or cancel")
+    })?;
+    let (doc, vars) = request(action);
     let client = surface_client(args.endpoint, None, None, None).await?;
     let data = client.mutate_raw(&doc, vars).await?;
     Ok(ParityControlOutput {
-        result: data["parityCheck"][&args.action].clone(),
-        action: args.action,
+        result: data["parityCheck"][action.field()].clone(),
+        action,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ALL: [ParityAction; 5] = [
+        ParityAction::Start,
+        ParityAction::StartCorrecting,
+        ParityAction::Pause,
+        ParityAction::Resume,
+        ParityAction::Cancel,
+    ];
 
     #[test]
     fn every_action_is_a_real_parity_mutation() {
@@ -100,28 +139,30 @@ mod tests {
             .iter()
             .map(|f| f["name"].as_str().unwrap().to_string())
             .collect();
-        for a in ACTIONS {
-            assert!(fields.iter().any(|f| f == a), "{a}");
-            assert!(request(a, false).unwrap().0.contains(a));
+        for a in ALL {
+            assert!(fields.iter().any(|f| f == a.field()), "{a:?}");
+            assert!(request(a).0.contains(a.field()));
         }
     }
 
     #[test]
-    fn start_is_check_only_unless_correct() {
-        let (doc, vars) = request("start", false).unwrap();
-        assert!(doc.contains("start(correct: $correct)"));
-        assert_eq!(vars, json!({ "correct": false }));
+    fn only_start_correcting_writes_corrections() {
+        assert_eq!(request(ParityAction::Start).1, json!({ "correct": false }));
         assert_eq!(
-            request("start", true).unwrap().1,
+            request(ParityAction::StartCorrecting).1,
             json!({ "correct": true })
         );
+        let (doc, vars) = request(ParityAction::Pause);
+        assert_eq!(doc, "mutation ParityControl { parityCheck { pause } }");
+        assert_eq!(vars, json!({}));
     }
 
     #[test]
-    fn pause_has_no_variables_and_unknown_is_refused() {
-        let (doc, vars) = request("pause", false).unwrap();
-        assert_eq!(doc, "mutation ParityControl { parityCheck { pause } }");
-        assert_eq!(vars, json!({}));
-        assert!(request("stop", false).is_err());
+    fn invalid_arguments_fail_at_parse_time() {
+        use plugin_toolkit::serde_json::from_value;
+        let ok: UnraidParityControlArgs =
+            from_value(json!({"action": "start_correcting"})).unwrap();
+        assert_eq!(ok.action, Some(ParityAction::StartCorrecting));
+        assert!(from_value::<UnraidParityControlArgs>(json!({"action": "stop"})).is_err());
     }
 }
