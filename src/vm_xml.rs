@@ -2,8 +2,10 @@
 //!
 //! VM definitions live in `libvirt.img`, outside the `unraid-config` backup,
 //! so this returns each definition with its checksum for orca to store.
-//! Admin-only: domain XML can carry VNC/SPICE passwords. Reads directly when
-//! permitted, otherwise through [`PrivilegedOp::ReadVmXml`]; changes nothing.
+//! Admin-only. VNC/SPICE `passwd` attributes are replaced with [`REDACTED`]
+//! unless `includeSecrets` is set; a redacted export restores without its
+//! console password. Reads directly when permitted, otherwise through
+//! [`PrivilegedOp::ReadVmXml`]; changes nothing.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -24,6 +26,43 @@ pub struct UnraidVmXmlArgs {
     #[arg(long)]
     #[serde(default)]
     pub vm: Option<String>,
+    /// Return console passwords verbatim instead of redacting them.
+    #[arg(long, default_value_t = false)]
+    #[serde(default)]
+    pub include_secrets: bool,
+}
+
+pub(crate) const REDACTED: &str = "REDACTED";
+
+/// Replace the value of every `passwd=` attribute (either quote style).
+/// Returns the new text and whether anything was replaced.
+pub(crate) fn redact_passwords(xml: &str) -> (String, bool) {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    let mut hit = false;
+    while let Some(i) = rest.find("passwd=") {
+        let (head, tail) = rest.split_at(i + "passwd=".len());
+        out.push_str(head);
+        let quote = tail.chars().next();
+        match quote.filter(|q| *q == '"' || *q == '\'') {
+            Some(q) => match tail[1..].find(q) {
+                Some(end) => {
+                    out.push(q);
+                    out.push_str(REDACTED);
+                    out.push(q);
+                    rest = &tail[end + 2..];
+                    hit = true;
+                }
+                None => {
+                    rest = tail;
+                    break;
+                }
+            },
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    (out, hit)
 }
 
 #[orca_struct]
@@ -33,8 +72,10 @@ pub struct VmXml {
     pub name: String,
     pub autostart: bool,
     pub xml: String,
-    /// Hex sha256 of `xml`, for checksum-verified backup.
+    /// Hex sha256 of `xml` as returned, for checksum-verified backup.
     pub sha256: String,
+    /// True when console passwords in `xml` were replaced with [`REDACTED`].
+    pub redacted: bool,
 }
 
 #[orca_struct]
@@ -73,9 +114,15 @@ pub(crate) fn read_direct(qemu_dir: &str, name: &str) -> Result<Option<String>> 
     }
 }
 
-pub(crate) fn entry(name: String, autostart: bool, xml: String) -> VmXml {
+pub(crate) fn entry(name: String, autostart: bool, raw: String, include_secrets: bool) -> VmXml {
+    let (xml, redacted) = if include_secrets {
+        (raw, false)
+    } else {
+        redact_passwords(&raw)
+    };
     VmXml {
         sha256: sha256_hex(xml.as_bytes()),
+        redacted,
         name,
         autostart,
         xml,
@@ -100,7 +147,7 @@ async fn unraid_vm_xml(args: UnraidVmXmlArgs, _ctx: &ToolCtx) -> Result<VmXmlOut
                     .await?
             }
         };
-        vms.push(entry(name, autostart, xml));
+        vms.push(entry(name, autostart, xml, args.include_secrets));
     }
     Ok(VmXmlOutput { vms })
 }
@@ -134,7 +181,7 @@ mod tests {
     fn reads_and_checksums_definitions() {
         let r = qemu();
         let xml = read_direct(r.str(), "pbs").unwrap().unwrap();
-        let e = entry("pbs".into(), true, xml.clone());
+        let e = entry("pbs".into(), true, xml.clone(), false);
         assert_eq!(e.xml, "<domain><name>pbs</name></domain>");
         assert_eq!(e.sha256, sha256_hex(xml.as_bytes()));
         assert_eq!(e.sha256.len(), 64);
@@ -148,5 +195,42 @@ mod tests {
                 .unwrap();
         assert_eq!(v["op"], "read_vm_xml");
         assert_eq!(v["payload"]["name"], "pbs");
+    }
+
+    const GRAPHICS: &str = "<graphics type='vnc' port='-1' passwd='s3cret'/>\
+<graphics type=\"spice\" passwd=\"p@ss\" autoport='yes'/>";
+
+    #[test]
+    fn console_passwords_are_redacted_by_default() {
+        let e = entry("ha".into(), false, GRAPHICS.into(), false);
+        assert!(e.redacted);
+        assert!(!e.xml.contains("s3cret") && !e.xml.contains("p@ss"));
+        assert!(e.xml.contains("passwd='REDACTED'"));
+        assert!(e.xml.contains("passwd=\"REDACTED\""));
+        assert!(e.xml.contains("autoport='yes'"), "rest of the tag kept");
+        assert_eq!(e.sha256, sha256_hex(e.xml.as_bytes()));
+    }
+
+    #[test]
+    fn include_secrets_returns_them_verbatim() {
+        let e = entry("ha".into(), false, GRAPHICS.into(), true);
+        assert!(!e.redacted);
+        assert_eq!(e.xml, GRAPHICS);
+    }
+
+    #[test]
+    fn redaction_leaves_passwordless_and_malformed_xml_alone() {
+        assert_eq!(
+            redact_passwords("<domain/>"),
+            ("<domain/>".to_string(), false)
+        );
+        assert_eq!(
+            redact_passwords("passwd=x"),
+            ("passwd=x".to_string(), false)
+        );
+        assert_eq!(
+            redact_passwords("passwd='open"),
+            ("passwd='open".to_string(), false)
+        );
     }
 }
