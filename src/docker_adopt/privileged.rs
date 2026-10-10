@@ -62,6 +62,11 @@ pub enum PrivilegedOp {
         name: String,
         on: bool,
     },
+    /// Create or remove a libvirt VM's `autostart/<name>.xml` symlink.
+    SetVmAutostart {
+        name: String,
+        on: bool,
+    },
     Rebuild {
         name: String,
     },
@@ -656,6 +661,14 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
                     Ok(if *on { "added" } else { "removed" }.to_string())
                 }
             }
+        }
+        // `/etc/libvirt/qemu` is root-owned, so no unprivileged user can plant
+        // a link there; the name is re-validated and the paths are fixed.
+        PrivilegedOp::SetVmAutostart { name, on } => {
+            let dir = Path::new(crate::vm_autostart::QEMU_DIR);
+            let change = crate::vm_autostart::plan(dir, name, *on)?;
+            crate::vm_autostart::apply(dir, name, change)?;
+            Ok(format!("{change:?}").to_lowercase())
         }
         PrivilegedOp::Rebuild { name } => {
             validate_name("container name", name)?;
