@@ -71,6 +71,13 @@ pub enum PrivilegedOp {
     ReadVmXml {
         name: String,
     },
+    /// Set a user share's SMB security and user lists (cfg + live conf).
+    SetSmbShare {
+        share: String,
+        security: String,
+        read_list: Vec<String>,
+        write_list: Vec<String>,
+    },
     Rebuild {
         name: String,
     },
@@ -680,6 +687,18 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
             safefs::read_file(&path)?
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .ok_or_else(|| anyhow!("no VM definition {}", path.display()))
+        }
+        PrivilegedOp::SetSmbShare {
+            share,
+            security,
+            read_list,
+            write_list,
+        } => {
+            use crate::smb_share_write::{SmbShareRequest, apply_in, reload_smbd};
+            let req = SmbShareRequest::new(share, security, read_list, write_list)?;
+            let cfg = crate::exports::UnraidExports::cfg_path(&req.share);
+            let conf = Path::new(crate::smb_shares::SHARES_CONF);
+            Ok(apply_in(&cfg, conf, &req, &reload_smbd)?.join("; "))
         }
         PrivilegedOp::Rebuild { name } => {
             validate_name("container name", name)?;

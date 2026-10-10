@@ -2,20 +2,25 @@
 //!
 //! Like NFS exports ([`crate::exports`]), an SMB share lives in two places that
 //! must agree: `/boot/config/shares/<name>.cfg` (persistent intent) and the
-//! live `[<name>]` section of `/etc/samba/smb-shares.conf`. This writes the cfg
-//! first, then edits only the access keys of the existing section (every other
-//! line is kept), then `smbcontrol smbd reload-config`. A share with no live
-//! section is refused: rendering a whole section is Unraid's job.
+//! live `[<name>]` section of `/etc/samba/smb-shares.conf`. [`apply_in`] writes
+//! the cfg first, then only the access keys of the existing section (every
+//! other line is kept), then reloads smbd; if the conf write or the reload
+//! fails, both files are put back as they were. A share with no live section
+//! is refused: rendering a whole section is Unraid's job.
 //!
-//! Execute-gated (dry-run by default). Both files are root-only to write.
+//! Execute-gated (dry-run by default). Both files are root-only, so the write
+//! runs as [`PrivilegedOp::SetSmbShare`], which re-validates everything.
 
-use std::fs;
-use std::process::Command;
+use std::path::Path;
 
 use plugin_toolkit::prelude::*;
 
+use crate::docker_adopt::privileged::{self, PrivilegedOp};
+use crate::docker_adopt::safefs;
 use crate::exports::UnraidExports;
 use crate::smb_shares::SHARES_CONF;
+
+const SMBCONTROL: &str = "/usr/bin/smbcontrol";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Security {
@@ -56,70 +61,131 @@ pub(crate) fn validate_user(u: &str) -> Result<()> {
     Ok(())
 }
 
-/// Share cfg keys for the requested access.
-pub(crate) fn cfg_updates(
-    sec: &Security,
-    read: &[String],
-    write: &[String],
-) -> Vec<(&'static str, String)> {
-    vec![
-        ("shareSecurity", sec.as_str().to_string()),
-        ("shareReadList", read.join(",")),
-        ("shareWriteList", write.join(",")),
-    ]
-}
-
-/// The access lines the `[share]` section gets, Unraid's mapping of each mode.
-pub(crate) fn access_lines(sec: &Security, read: &[String], write: &[String]) -> Vec<String> {
-    let mut v = Vec::new();
-    match sec {
-        Security::Public => {
-            v.push("public = yes".into());
-            v.push("writeable = yes".into());
-        }
-        Security::Secure => {
-            v.push("public = yes".into());
-            v.push("writeable = no".into());
-            if !write.is_empty() {
-                v.push(format!("write list = {}", write.join(",")));
-            }
-        }
-        Security::Private => {
-            let mut valid: Vec<&String> = read.iter().chain(write).collect();
-            valid.sort();
-            valid.dedup();
-            v.push("public = no".into());
-            v.push("writeable = no".into());
-            let valid: Vec<&str> = valid.iter().map(|s| s.as_str()).collect();
-            v.push(format!("valid users = {}", valid.join(",")));
-            if !write.is_empty() {
-                v.push(format!("write list = {}", write.join(",")));
-            }
-        }
+/// Unraid share names may contain spaces. Anything that would escape the cfg
+/// file name or the `[name]` header (separators, brackets, quotes, control
+/// characters, a leading dot) is refused.
+pub(crate) fn validate_share_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(['.', ' '])
+        && !name.ends_with(' ')
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '+' | '(' | ')')
+        });
+    if !ok {
+        bail!("invalid share name '{name}'");
     }
-    v
+    Ok(())
 }
 
+/// One validated change; built identically on both sides of the privilege
+/// boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SmbShareRequest {
+    pub share: String,
+    pub security: Security,
+    pub read_list: Vec<String>,
+    pub write_list: Vec<String>,
+}
+
+impl SmbShareRequest {
+    pub fn new(
+        share: &str,
+        security: &str,
+        read_list: &[String],
+        write_list: &[String],
+    ) -> Result<Self> {
+        validate_share_name(share)?;
+        let security = Security::parse(security)?;
+        for u in read_list.iter().chain(write_list) {
+            validate_user(u)?;
+        }
+        match security {
+            Security::Public if !read_list.is_empty() || !write_list.is_empty() => {
+                bail!("public shares admit everyone; readList and writeList would be ignored")
+            }
+            Security::Secure if !read_list.is_empty() => {
+                bail!("secure shares are readable by everyone; readList would be ignored")
+            }
+            Security::Private if read_list.is_empty() && write_list.is_empty() => {
+                bail!("private needs at least one user in readList or writeList")
+            }
+            _ => {}
+        }
+        Ok(Self {
+            share: share.to_string(),
+            security,
+            read_list: read_list.to_vec(),
+            write_list: write_list.to_vec(),
+        })
+    }
+
+    fn cfg_updates(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("shareSecurity", self.security.as_str().to_string()),
+            ("shareReadList", self.read_list.join(",")),
+            ("shareWriteList", self.write_list.join(",")),
+        ]
+    }
+
+    /// The access lines the `[share]` section gets, Unraid's mapping of each mode.
+    pub fn access_lines(&self) -> Vec<String> {
+        let (read, write) = (&self.read_list, &self.write_list);
+        let mut v = Vec::new();
+        match self.security {
+            Security::Public => {
+                v.push("public = yes".into());
+                v.push("writeable = yes".into());
+            }
+            Security::Secure => {
+                v.push("public = yes".into());
+                v.push("writeable = no".into());
+                if !write.is_empty() {
+                    v.push(format!("write list = {}", write.join(",")));
+                }
+            }
+            Security::Private => {
+                let mut valid: Vec<&str> = read.iter().chain(write).map(String::as_str).collect();
+                valid.sort_unstable();
+                valid.dedup();
+                v.push("public = no".into());
+                v.push("writeable = no".into());
+                v.push(format!("valid users = {}", valid.join(",")));
+                if !write.is_empty() {
+                    v.push(format!("write list = {}", write.join(",")));
+                }
+            }
+        }
+        v
+    }
+}
+
+/// Every key that grants or restricts access; all are replaced so no stale
+/// line can contradict the requested mode.
 const ACCESS_KEYS: &[&str] = &[
     "public",
     "guest ok",
+    "guest only",
     "writeable",
     "writable",
+    "write ok",
     "read only",
     "valid users",
+    "invalid users",
     "write list",
     "read list",
 ];
 
-/// Replace the access keys of `[share]` in `conf`, keeping every other line.
+/// Replace the access keys of `[share]` (matched case-insensitively, as Samba
+/// does) in `conf`, keeping every other line.
 pub(crate) fn rewrite_section(conf: &str, share: &str, access: &[String]) -> Result<String> {
-    let header = format!("[{share}]");
+    let header = share.to_ascii_lowercase();
     let mut out: Vec<String> = Vec::new();
     let (mut found, mut inside) = (false, false);
     for line in conf.lines() {
         let t = line.trim();
-        if t.starts_with('[') {
-            inside = t == header;
+        if let Some(name) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            inside = name.trim().to_ascii_lowercase() == header;
             out.push(line.to_string());
             if inside {
                 found = true;
@@ -143,20 +209,76 @@ pub(crate) fn rewrite_section(conf: &str, share: &str, access: &[String]) -> Res
     Ok(s)
 }
 
+/// Apply `req` to the cfg at `cfg` and the conf at `conf`, then `reload`.
+/// Nothing is written until both new contents are computed; a failed conf
+/// write or reload restores both files.
+pub(crate) fn apply_in(
+    cfg: &Path,
+    conf: &Path,
+    req: &SmbShareRequest,
+    reload: &dyn Fn() -> Result<()>,
+) -> Result<Vec<String>> {
+    let old_cfg = safefs::read_file(cfg)?
+        .ok_or_else(|| anyhow!("share '{}' has no config at {}", req.share, cfg.display()))?;
+    let new_cfg =
+        UnraidExports::write_cfg_keys(&String::from_utf8_lossy(&old_cfg), &req.cfg_updates());
+    let old_conf =
+        safefs::read_file(conf)?.ok_or_else(|| anyhow!("{} is missing", conf.display()))?;
+    let access = req.access_lines();
+    let new_conf = rewrite_section(&String::from_utf8_lossy(&old_conf), &req.share, &access)?;
+
+    safefs::replace_file(cfg, new_cfg.as_bytes(), 0o600)?;
+    let restore = |what: &str,
+                   e: plugin_toolkit::anyhow::Error,
+                   conf_too: bool|
+     -> plugin_toolkit::anyhow::Error {
+        let mut undo = safefs::replace_file(cfg, &old_cfg, 0o600).err();
+        if conf_too {
+            undo = undo.or(safefs::replace_file(conf, &old_conf, 0o644).err());
+        }
+        match undo {
+            None => anyhow!("{what} failed, both files restored: {e}"),
+            Some(u) => anyhow!("{what} failed ({e}) AND the restore failed: {u}"),
+        }
+    };
+    if let Err(e) = safefs::replace_file(conf, new_conf.as_bytes(), 0o644) {
+        return Err(restore("writing the smb conf", e, false));
+    }
+    if let Err(e) = reload() {
+        return Err(restore("reloading smbd", e, true));
+    }
+    Ok(access)
+}
+
+/// `smbcontrol smbd reload-config`, run as root by the privileged op.
+pub(crate) fn reload_smbd() -> Result<()> {
+    let out = std::process::Command::new(SMBCONTROL)
+        .args(["smbd", "reload-config"])
+        .output()
+        .map_err(|e| anyhow!("run {SMBCONTROL}: {e}"))?;
+    if !out.status.success() {
+        bail!(
+            "{SMBCONTROL} smbd reload-config failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidSmbShareSetArgs {
-    /// User share name (`/mnt/user/<share>`).
+    /// User share name (`/mnt/user/<share>`); may contain spaces.
     #[arg(long)]
     pub share: String,
     /// public | secure | private.
     #[arg(long)]
     pub security: String,
-    /// Read-only users (private mode).
+    /// Read-only users (private only).
     #[arg(long)]
     #[serde(default)]
     pub read_list: Vec<String>,
-    /// Users with write access (secure and private modes).
+    /// Users with write access (secure and private).
     #[arg(long)]
     #[serde(default)]
     pub write_list: Vec<String>,
@@ -168,8 +290,24 @@ pub struct UnraidSmbShareSetArgs {
 pub struct SmbShareSetOutput {
     pub share: String,
     pub security: String,
-    /// The access lines now in the live section.
-    pub access: Vec<String>,
+    /// The root side's report: the access lines now in the live section.
+    pub applied: String,
+}
+
+/// The privileged op for validated `args`.
+pub(crate) fn op_for(args: &UnraidSmbShareSetArgs) -> Result<PrivilegedOp> {
+    SmbShareRequest::new(
+        &args.share,
+        &args.security,
+        &args.read_list,
+        &args.write_list,
+    )?;
+    Ok(PrivilegedOp::SetSmbShare {
+        share: args.share.clone(),
+        security: args.security.clone(),
+        read_list: args.read_list.clone(),
+        write_list: args.write_list.clone(),
+    })
 }
 
 /// Set an SMB share's security and user lists. Dry-run unless `execute: true`.
@@ -184,39 +322,14 @@ async fn unraid_smb_share_set(
     args: UnraidSmbShareSetArgs,
     _ctx: &ToolCtx,
 ) -> Result<SmbShareSetOutput> {
-    crate::docker_adopt::validate_name("share name", &args.share)?;
-    let sec = Security::parse(&args.security)?;
-    for u in args.read_list.iter().chain(&args.write_list) {
-        validate_user(u)?;
-    }
-    if sec == Security::Private && args.read_list.is_empty() && args.write_list.is_empty() {
-        bail!("private needs at least one user in readList or writeList");
-    }
-    let access = access_lines(&sec, &args.read_list, &args.write_list);
-    let conf = fs::read_to_string(SHARES_CONF).map_err(|e| anyhow!("read {SHARES_CONF}: {e}"))?;
-    let next_conf = rewrite_section(&conf, &args.share, &access)?;
-
-    let cfg = UnraidExports::cfg_path(&args.share);
-    let text = fs::read_to_string(&cfg)
-        .map_err(|e| anyhow!("{}", UnraidExports::cfg_read_error(&args.share, &cfg, &e)))?;
-    let updates = cfg_updates(&sec, &args.read_list, &args.write_list);
-    fs::write(&cfg, UnraidExports::write_cfg_keys(&text, &updates))
-        .map_err(|e| anyhow!("write {}: {e}", cfg.display()))?;
-    fs::write(SHARES_CONF, next_conf).map_err(|e| anyhow!("write {SHARES_CONF}: {e}"))?;
-    let out = Command::new("smbcontrol")
-        .args(["smbd", "reload-config"])
-        .output()
-        .map_err(|e| anyhow!("run smbcontrol: {e}"))?;
-    if !out.status.success() {
-        bail!(
-            "smbcontrol smbd reload-config failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
+    let op = op_for(&args)?;
+    let runner =
+        privileged::runner().ok_or_else(|| anyhow!(privileged::missing_runner_blocker()))?;
+    let applied = runner.run(&op).await?;
     Ok(SmbShareSetOutput {
         share: args.share,
         security: args.security,
-        access,
+        applied,
     })
 }
 
@@ -224,21 +337,22 @@ async fn unraid_smb_share_set(
 mod tests {
     use super::*;
     use crate::smb_shares::parse;
+    use crate::test_support::FakeRoot;
+    use std::fs;
 
     const CONF: &str = "\
 [global]
 \tworkgroup = WORKGROUP
-[data]
-\tpath = /mnt/user/data
-\tcomment =
+[Data]
+\tpath = /mnt/user/Data
 \tbrowseable = yes
-\t# Public
 \tpublic = yes
 \twriteable = yes
-\tcase sensitive = auto
+\tguest only = yes
+\twrite ok = yes
 \tvfs objects = catia fruit streams_xattr
-[media]
-\tpath = /mnt/user/media
+[My Media]
+\tpath = /mnt/user/My Media
 \tpublic = yes
 \twriteable = yes
 ";
@@ -247,52 +361,147 @@ mod tests {
         v.iter().map(|x| x.to_string()).collect()
     }
 
+    fn req(share: &str, sec: &str, r: &[&str], w: &[&str]) -> SmbShareRequest {
+        SmbShareRequest::new(share, sec, &s(r), &s(w)).unwrap()
+    }
+
+    fn fake() -> FakeRoot {
+        let f = FakeRoot::new("smbw");
+        f.write(
+            "shares/Data.cfg",
+            "shareComment=\"x\"\nshareSecurity=\"public\"\n",
+        )
+        .write("smb-shares.conf", CONF);
+        f
+    }
+
     #[test]
-    fn private_section_keeps_unrelated_lines_and_parses_back_private() {
-        let access = access_lines(&Security::Private, &s(&["ro"]), &s(&["scott"]));
-        let out = rewrite_section(CONF, "data", &access).unwrap();
+    fn section_match_is_case_insensitive_and_clears_every_access_key() {
+        let r = req("data", "private", &["ro"], &["scott"]);
+        let out = rewrite_section(CONF, "data", &r.access_lines()).unwrap();
+        assert!(!out.contains("guest only") && !out.contains("write ok"));
         assert!(out.contains("vfs objects = catia fruit streams_xattr"));
-        assert!(out.contains("browseable = yes"));
-        assert!(out.contains("valid users = ro,scott"));
         let shares = parse(&out);
-        let data = shares.iter().find(|x| x.name == "data").unwrap();
+        let data = shares.iter().find(|x| x.name == "Data").unwrap();
         assert_eq!(data.mode(), "private");
         assert_eq!(data.write_list, ["scott"]);
-        let media = shares.iter().find(|x| x.name == "media").unwrap();
+        let media = shares.iter().find(|x| x.name == "My Media").unwrap();
         assert_eq!(media.mode(), "public", "other sections untouched");
     }
 
     #[test]
-    fn secure_round_trips_through_the_reader() {
-        let access = access_lines(&Security::Secure, &[], &s(&["scott"]));
-        let out = rewrite_section(CONF, "media", &access).unwrap();
-        let media = parse(&out).into_iter().find(|x| x.name == "media").unwrap();
-        assert_eq!(media.mode(), "secure");
-        assert_eq!(media.write_list, ["scott"]);
-    }
-
-    #[test]
-    fn missing_section_is_refused() {
-        let e = rewrite_section(CONF, "backups", &[])
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("no section"));
-    }
-
-    #[test]
-    fn cfg_keys_and_validation() {
-        assert_eq!(
-            cfg_updates(&Security::Secure, &[], &s(&["a", "b"])),
-            [
-                ("shareSecurity", "secure".to_string()),
-                ("shareReadList", String::new()),
-                ("shareWriteList", "a,b".to_string()),
-            ]
-        );
-        assert!(Security::parse("open").is_err());
-        assert!(validate_user("scott").is_ok());
-        for bad in ["", "a b", "a,b", "a\nb", "a=b"] {
-            assert!(validate_user(bad).is_err(), "{bad:?}");
+    fn share_names_with_spaces_are_accepted_unsafe_ones_refused() {
+        let r = req("My Media", "secure", &[], &["scott"]);
+        let out = rewrite_section(CONF, &r.share, &r.access_lines()).unwrap();
+        let m = parse(&out)
+            .into_iter()
+            .find(|x| x.name == "My Media")
+            .unwrap();
+        assert_eq!(m.mode(), "secure");
+        for bad in [
+            "", ".hidden", "a/b", "a]b", "a\"b", " lead", "trail ", "a\nb", "a=b",
+        ] {
+            assert!(validate_share_name(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn lists_the_mode_would_ignore_are_refused() {
+        let e = |sec: &str, r: &[&str], w: &[&str]| {
+            SmbShareRequest::new("Data", sec, &s(r), &s(w))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(e("public", &[], &["a"]).contains("would be ignored"));
+        assert!(e("secure", &["a"], &[]).contains("readList would be ignored"));
+        assert!(e("private", &[], &[]).contains("at least one user"));
+        assert!(e("open", &[], &[]).contains("invalid security"));
+        assert!(e("private", &["a b"], &[]).contains("invalid user"));
+    }
+
+    #[test]
+    fn apply_writes_cfg_then_conf_then_reloads() {
+        let f = fake();
+        let (cfg, conf) = (
+            f.path().join("shares/Data.cfg"),
+            f.path().join("smb-shares.conf"),
+        );
+        let reloaded = std::cell::Cell::new(false);
+        let access = apply_in(
+            &cfg,
+            &conf,
+            &req("Data", "secure", &[], &["scott"]),
+            &|| {
+                reloaded.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(reloaded.get());
+        assert!(access.contains(&"write list = scott".to_string()));
+        let cfg_text = fs::read_to_string(&cfg).unwrap();
+        assert!(cfg_text.contains("shareSecurity=\"secure\""));
+        assert!(cfg_text.contains("shareWriteList=\"scott\""));
+        assert!(
+            cfg_text.contains("shareComment=\"x\""),
+            "unmodelled keys kept"
+        );
+        let data = parse(&fs::read_to_string(&conf).unwrap())
+            .into_iter()
+            .find(|x| x.name == "Data")
+            .unwrap();
+        assert_eq!(data.mode(), "secure");
+    }
+
+    #[test]
+    fn failed_reload_restores_both_files() {
+        let f = fake();
+        let (cfg, conf) = (
+            f.path().join("shares/Data.cfg"),
+            f.path().join("smb-shares.conf"),
+        );
+        let (cfg0, conf0) = (fs::read(&cfg).unwrap(), fs::read(&conf).unwrap());
+        let e = apply_in(&cfg, &conf, &req("Data", "private", &["a"], &[]), &|| {
+            bail!("smbd not running")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("reloading smbd failed, both files restored"));
+        assert_eq!(fs::read(&cfg).unwrap(), cfg0);
+        assert_eq!(fs::read(&conf).unwrap(), conf0);
+    }
+
+    #[test]
+    fn nothing_is_written_when_the_section_is_missing() {
+        let f = fake();
+        f.write("shares/Backups.cfg", "shareSecurity=\"public\"\n");
+        let cfg = f.path().join("shares/Backups.cfg");
+        let before = fs::read(&cfg).unwrap();
+        let e = apply_in(
+            &cfg,
+            &f.path().join("smb-shares.conf"),
+            &req("Backups", "public", &[], &[]),
+            &|| Ok(()),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("no section"));
+        assert_eq!(fs::read(&cfg).unwrap(), before);
+    }
+
+    #[test]
+    fn tool_body_validates_before_reaching_root() {
+        let args = |share: &str, sec: &str, r: &[&str]| UnraidSmbShareSetArgs {
+            share: share.into(),
+            security: sec.into(),
+            read_list: s(r),
+            write_list: vec![],
+        };
+        assert!(op_for(&args("../x", "public", &[])).is_err());
+        assert!(op_for(&args("Data", "secure", &["a"])).is_err());
+        let op = op_for(&args("My Media", "private", &["a"])).unwrap();
+        let v = plugin_toolkit::serde_json::to_value(&op).unwrap();
+        assert_eq!(v["op"], "set_smb_share");
+        assert_eq!(v["payload"]["share"], "My Media");
+        assert_eq!(v["payload"]["read_list"][0], "a");
     }
 }
