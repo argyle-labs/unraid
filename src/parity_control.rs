@@ -68,6 +68,20 @@ pub(crate) fn request(action: ParityAction) -> (String, Value) {
     }
 }
 
+/// The mutation's JSON result from `data`. It is a free-form JSON scalar, so
+/// only the shapes that mean failure are rejected: missing/null, or `false`.
+/// GraphQL errors are already `Err` from the client.
+pub(crate) fn mutation_result(data: &Value, action: ParityAction) -> Result<Value> {
+    match &data["parityCheck"][action.field()] {
+        Value::Null => bail!(
+            "unexpected response to parityCheck.{}: {data}",
+            action.field()
+        ),
+        Value::Bool(false) => bail!("Unraid reported the parity {:?} did not succeed", action),
+        v => Ok(v.clone()),
+    }
+}
+
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidParityControlArgs {
@@ -124,7 +138,7 @@ async fn unraid_parity_control(
     let client = surface_client(args.endpoint, None, None, None).await?;
     let data = client.mutate_raw(&doc, vars).await?;
     Ok(ParityControlOutput {
-        result: data["parityCheck"][action.field()].clone(),
+        result: mutation_result(&data, action)?,
         action,
         executed: true,
     })
@@ -208,5 +222,25 @@ mod tests {
             e.to_string().contains("`action` is required"),
             "caught in the dry run"
         );
+    }
+
+    #[test]
+    fn false_or_missing_result_is_an_error() {
+        let p = ParityAction::Pause;
+        assert_eq!(
+            mutation_result(&json!({"parityCheck": {"pause": {"ok": 1}}}), p).unwrap(),
+            json!({"ok": 1})
+        );
+        assert!(mutation_result(&json!({"parityCheck": {"pause": true}}), p).is_ok());
+        let e = mutation_result(&json!({"parityCheck": {"pause": false}}), p).unwrap_err();
+        assert!(e.to_string().contains("did not succeed"));
+        for bad in [
+            json!(null),
+            json!({"parityCheck": null}),
+            json!({"parityCheck": {}}),
+        ] {
+            let e = mutation_result(&bad, p).unwrap_err().to_string();
+            assert!(e.contains("unexpected response"), "{bad}");
+        }
     }
 }
