@@ -29,9 +29,9 @@ const SHARE_CFG_DIR: &str = "/boot/config/shares";
 /// Root of the user shares an export path lives under.
 const USER_SHARE_ROOT: &str = "/mnt/user";
 /// The live NFS export table.
-const EXPORTS_FILE: &str = "/etc/exports";
-const SEC_NFS_INI: &str = "/var/local/emhttp/sec_nfs.ini";
-const EMHTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const EXPORTS_FILE: &str = "/etc/exports";
+pub(crate) const SEC_NFS_INI: &str = "/var/local/emhttp/sec_nfs.ini";
+pub(crate) const EMHTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const EMHTTP_DEFAULT_OPTIONS: &[&str] = &["async", "no_subtree_check"];
 const SHARE_SETTING_EXTRA_KEYS: &[&str] = &["cow", "exclusive"];
 const STATUS_LINE_MAX: u64 = 4096;
@@ -276,7 +276,7 @@ fn nfs_form(
     }
 }
 
-fn nfs_body(fields: &[(&str, String)], csrf: &str) -> String {
+pub(crate) fn nfs_body(fields: &[(&str, String)], csrf: &str) -> String {
     fields
         .iter()
         .map(|(k, v)| format!("{k}={}", share_cache::urlencode(v)))
@@ -305,7 +305,7 @@ fn check_status(status: &str) -> Result<()> {
     }
 }
 
-fn emhttp_post(socket: &Path, body: &str, timeout: std::time::Duration) -> Result<()> {
+pub(crate) fn emhttp_post(socket: &Path, body: &str, timeout: std::time::Duration) -> Result<()> {
     use std::io::{BufRead, BufReader, Read, Write};
     let mut s = std::os::unix::net::UnixStream::connect(socket)
         .map_err(|e| anyhow!("connect {}: {e}", socket.display()))?;
@@ -335,9 +335,9 @@ fn emhttp_post(socket: &Path, body: &str, timeout: std::time::Duration) -> Resul
     Ok(())
 }
 
-type ClientGroups = Vec<(String, Vec<String>)>;
+pub(crate) type ClientGroups = Vec<(String, Vec<String>)>;
 
-fn live_groups(exports: &str, path: &str) -> Option<(Vec<String>, ClientGroups)> {
+pub(crate) fn live_groups(exports: &str, path: &str) -> Option<(Vec<String>, ClientGroups)> {
     exports.lines().find_map(|line| {
         let rest = line.trim().strip_prefix('"')?;
         let (p, rest) = rest.split_once('"')?;
@@ -438,7 +438,10 @@ fn check_settings(
         .collect()
 }
 
-fn sec_nfs(sec_nfs_ini: &Path, share: &str) -> Result<std::collections::BTreeMap<String, String>> {
+pub(crate) fn sec_nfs(
+    sec_nfs_ini: &Path,
+    share: &str,
+) -> Result<std::collections::BTreeMap<String, String>> {
     let text = fs::read_to_string(sec_nfs_ini)
         .map_err(|e| anyhow!("read {}: {e}", sec_nfs_ini.display()))?;
     share_cache::parse_ini(&text)
