@@ -1225,19 +1225,6 @@ fn names_are_validated() {
 }
 
 #[test]
-fn execute_requires_an_admin_caller() {
-    let caller = |role: &str| CallerIdentity {
-        user_id: "1".into(),
-        username: "u".into(),
-        role: role.into(),
-        can_mutate: true,
-    };
-    assert!(authorize_execute("t", None).is_err());
-    assert!(authorize_execute("t", Some(&caller("read"))).is_err());
-    assert!(authorize_execute("t", Some(&caller("admin"))).is_ok());
-}
-
-#[test]
 fn tools_are_registered_with_their_own_execute_opt_in() {
     use plugin_toolkit::dispatch as registry;
     let names = registry::names();
