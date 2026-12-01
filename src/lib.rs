@@ -150,10 +150,7 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("url", &self.url)
             .field("api_key", &REDACTED)
-            .field(
-                "csrf_token",
-                &self.csrf_token.as_ref().map(|_| REDACTED),
-            )
+            .field("csrf_token", &self.csrf_token.as_ref().map(|_| REDACTED))
             .field("insecure", &self.insecure)
             .finish()
     }
