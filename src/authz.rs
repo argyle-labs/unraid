@@ -10,7 +10,7 @@ use plugin_toolkit::prelude::*;
 
 /// Fail closed: only an identified admin-tier caller passes.
 pub fn require_admin(tool: &str, caller: Option<&CallerIdentity>) -> Result<()> {
-    plugin_toolkit::authz::require_caller_admin(&format!("{tool}:"), caller)
+    plugin_toolkit::authz::require_caller_admin(tool, caller)
 }
 
 /// A `ToolCtx` carrying a caller with `role`, or none, for verb tests.
