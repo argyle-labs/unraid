@@ -79,6 +79,7 @@ use crate::generated::v7_3_1::{
     parity_history, remove_plugin, shares, ups_configuration, ups_devices, vars_version, vms,
 };
 use plugin_toolkit::graphql::{Client as GraphQlClient, GraphQLQuery, GraphQlErrors};
+use plugin_toolkit::scrub::REDACTED;
 use plugin_toolkit::tracing;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -148,11 +149,8 @@ impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
             .field("url", &self.url)
-            .field("api_key", &"<redacted>")
-            .field(
-                "csrf_token",
-                &self.csrf_token.as_ref().map(|_| "<redacted>"),
-            )
+            .field("api_key", &REDACTED)
+            .field("csrf_token", &self.csrf_token.as_ref().map(|_| REDACTED))
             .field("insecure", &self.insecure)
             .finish()
     }
