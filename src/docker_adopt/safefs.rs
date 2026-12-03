@@ -685,7 +685,9 @@ fn fd_xattrs(fd: BorrowedFd<'_>, shown: &Path, max: usize) -> Result<Xattrs> {
     collect_xattrs(
         shown,
         max,
+        || rustix::fs::flistxattr_query(fd),
         |b| rustix::fs::flistxattr(fd, b),
+        |n| rustix::fs::fgetxattr_query(fd, n),
         |n, b| rustix::fs::fgetxattr(fd, n, b),
     )
 }
@@ -698,7 +700,9 @@ fn symlink_xattrs(dir: &Dir, name: &OsStr, max: usize) -> Result<Xattrs> {
     collect_xattrs(
         &dir.path.join(name),
         max,
+        || rustix::fs::llistxattr_query(&path),
         |b| rustix::fs::llistxattr(&path, b),
+        |n| rustix::fs::lgetxattr_query(&path, n),
         |n, b| rustix::fs::lgetxattr(&path, n, b),
     )
 }
@@ -711,7 +715,9 @@ fn symlink_xattrs(_dir: &Dir, _name: &OsStr, _max: usize) -> Result<Xattrs> {
 fn collect_xattrs(
     shown: &Path,
     max: usize,
+    list_len: impl FnMut() -> rustix::io::Result<usize>,
     list: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
+    mut get_len: impl FnMut(&[u8]) -> rustix::io::Result<usize>,
     mut get: impl FnMut(&[u8], &mut [u8]) -> rustix::io::Result<usize>,
 ) -> Result<Xattrs> {
     let err = |e: Errno| match e {
@@ -721,7 +727,7 @@ fn collect_xattrs(
         ),
         e => anyhow!("read extended attributes of {}: {e}", shown.display()),
     };
-    let names = match read_sized(max, list) {
+    let names = match read_sized(max, list_len, list) {
         Ok(n) => n,
         Err(Errno::NOTSUP) => return Ok(Vec::new()),
         Err(e) => return Err(err(e)),
@@ -729,7 +735,7 @@ fn collect_xattrs(
     let mut left = max - names.len();
     let mut out = Vec::new();
     for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
-        let value = read_sized(left, |b| get(name, b)).map_err(err)?;
+        let value = read_sized(left, || get_len(name), |b| get(name, b)).map_err(err)?;
         left -= value.len();
         out.push((name.to_vec(), value));
     }
@@ -741,10 +747,11 @@ fn collect_xattrs(
 /// `TOOBIG` when it needs more than `max` bytes.
 fn read_sized(
     max: usize,
+    mut len: impl FnMut() -> rustix::io::Result<usize>,
     mut f: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
 ) -> Result<Vec<u8>, Errno> {
     for _ in 0..8 {
-        let n = f(&mut [])?;
+        let n = len()?;
         if n > max {
             return Err(Errno::TOOBIG);
         }

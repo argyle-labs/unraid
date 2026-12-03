@@ -52,7 +52,7 @@ plugin-toolkit = { version = ">=0.2.6-rc.1", registry = "gitea", package = "orca
 # under the world-writable /mnt/user/appdata is never followed; the toolkit
 # exposes no fd-relative fs API. sha2 hashes copied files from those
 # descriptors. Both are already in the toolkit's dependency graph.
-rustix = { version = "1.1", features = ["fs", "process", "std"] }
+rustix = { version = "1.1.6", features = ["fs", "process", "std"] }
 sha2 = "0.11"
 # Pipes the privileged request to sudo; the toolkit `Command` cannot close
 # stdin. `rt` moves blocking emhttp socket writes off the executor. Already in
