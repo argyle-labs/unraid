@@ -8,19 +8,9 @@
 use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::prelude::*;
 
-/// Fail closed: only an identified caller with role `admin` passes.
+/// Fail closed: only an identified admin-tier caller passes.
 pub fn require_admin(tool: &str, caller: Option<&CallerIdentity>) -> Result<()> {
-    match caller {
-        Some(c) if c.role == "admin" => Ok(()),
-        Some(c) => bail!(
-            "{tool}: requires role 'admin' (dry run included); caller '{}' has '{}'",
-            c.username,
-            c.role
-        ),
-        None => bail!(
-            "{tool}: refused: the call carries no caller identity, so admin cannot be verified"
-        ),
-    }
+    plugin_toolkit::authz::require_caller_admin(tool, caller)
 }
 
 /// A `ToolCtx` carrying a caller with `role`, or none, for verb tests.
@@ -48,33 +38,4 @@ pub(crate) fn test_ctx(role: Option<&str>) -> ToolCtx {
         can_mutate: true,
     }));
     ctx
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn caller(role: &str) -> CallerIdentity {
-        CallerIdentity {
-            user_id: "1".into(),
-            username: "u".into(),
-            role: role.into(),
-            can_mutate: true,
-        }
-    }
-
-    #[test]
-    fn only_an_identified_admin_passes() {
-        assert!(require_admin("t", Some(&caller("admin"))).is_ok());
-        let e = require_admin("t", Some(&caller("user")))
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("dry run included") && e.contains("'user'"));
-        assert!(
-            require_admin("t", None)
-                .unwrap_err()
-                .to_string()
-                .contains("no caller identity")
-        );
-    }
 }

@@ -76,17 +76,7 @@ fn icon_base(arg: Option<String>) -> Result<String> {
 
 /// Fail closed: applying changes needs an identified admin caller.
 pub fn authorize_execute(tool: &str, caller: Option<&CallerIdentity>) -> Result<()> {
-    match caller {
-        Some(c) if c.role == "admin" => Ok(()),
-        Some(c) => bail!(
-            "{tool}: execute requires role 'admin'; caller '{}' has '{}'",
-            c.username,
-            c.role
-        ),
-        None => bail!(
-            "{tool}: execute refused: the call carries no caller identity, so admin cannot be verified"
-        ),
-    }
+    plugin_toolkit::authz::require_caller_admin(&format!("{tool}: execute"), caller)
 }
 
 // ── steps ────────────────────────────────────────────────────────────────────
