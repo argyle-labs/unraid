@@ -750,8 +750,18 @@ fn read_sized(
     mut len: impl FnMut() -> rustix::io::Result<usize>,
     mut f: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
 ) -> Result<Vec<u8>, Errno> {
+    let mut requeried = false;
     for _ in 0..8 {
-        let n = len()?;
+        let mut n = len()?;
+        // A zero-length read is itself a size query, so it cannot report ERANGE
+        // if the value grew; confirm the empty size instead of reading it.
+        if n == 0 && !requeried {
+            requeried = true;
+            n = len()?;
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
         if n > max {
             return Err(Errno::TOOBIG);
         }
@@ -772,6 +782,72 @@ fn read_sized(
 pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn read_sized_reads_queried_size() {
+        let got = read_sized(
+            16,
+            || Ok(3),
+            |b| {
+                b.copy_from_slice(b"abc");
+                Ok(3)
+            },
+        );
+        assert_eq!(got, Ok(b"abc".to_vec()));
+    }
+
+    #[test]
+    fn read_sized_retries_on_range() {
+        let sizes = RefCell::new(vec![4, 2]);
+        let got = read_sized(
+            16,
+            || Ok(sizes.borrow_mut().pop().unwrap()),
+            |b| {
+                if b.len() < 4 {
+                    return Err(Errno::RANGE);
+                }
+                b.copy_from_slice(b"abcd");
+                Ok(4)
+            },
+        );
+        assert_eq!(got, Ok(b"abcd".to_vec()));
+    }
+
+    #[test]
+    fn read_sized_rejects_oversize() {
+        let got = read_sized(2, || Ok(3), |_| panic!("read past cap"));
+        assert_eq!(got, Err(Errno::TOOBIG));
+    }
+
+    #[test]
+    fn read_sized_zero_stays_empty() {
+        let queries = RefCell::new(0);
+        let got = read_sized(
+            16,
+            || {
+                *queries.borrow_mut() += 1;
+                Ok(0)
+            },
+            |_| panic!("zero-length read"),
+        );
+        assert_eq!(got, Ok(Vec::new()));
+        assert_eq!(*queries.borrow(), 2);
+    }
+
+    #[test]
+    fn read_sized_zero_then_grows() {
+        let sizes = RefCell::new(vec![2, 0]);
+        let got = read_sized(
+            16,
+            || Ok(sizes.borrow_mut().pop().unwrap()),
+            |b| {
+                assert!(!b.is_empty());
+                b.copy_from_slice(b"hi");
+                Ok(2)
+            },
+        );
+        assert_eq!(got, Ok(b"hi".to_vec()));
+    }
 
     type Hook = Box<dyn FnOnce(&Path)>;
 
