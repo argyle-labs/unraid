@@ -2,9 +2,10 @@
 //!
 //! The mover is started the way the Main page's "Move" button does it: a
 //! `cmdStartMover` request to emhttp's `/update.htm`, sent as
-//! [`PrivilegedOp::StartMover`] because emhttpd's socket is root-only. emhttp
-//! records a running mover as `shareMoverActive="yes"` in `var.ini`, and the
-//! mover script holds a pid file while it runs; either means it is still busy.
+//! [`PrivilegedOp::StartMover`] because emhttpd's socket is root-only. The
+//! mover counts as running while emhttp's `var.ini` flag says so or the pid in
+//! its pid file is alive. Files a client holds open, such as Time Machine
+//! sparsebundles, are skipped by the mover.
 
 use std::path::Path;
 
@@ -14,7 +15,14 @@ use crate::authz::require_admin;
 use crate::docker_adopt::privileged::{self, PrivilegedOp};
 use crate::share_cache::{self, EMHTTPD_SOCKET, VAR_INI};
 
+// Unraid's mover interface, unverified on a live host; correct here.
+/// The `/update.htm` query the Main page's "Move" button sends.
+const START_MOVER_QUERY: &str = "cmdStartMover=Move";
+/// The `var.ini` key emhttp sets to `"yes"` while the mover runs.
+const MOVER_ACTIVE_KEY: &str = "shareMoverActive";
+/// The pid file the mover script writes while it runs.
 const MOVER_PID: &str = "/var/run/mover.pid";
+const PROC: &str = "/proc";
 
 fn start_in(var_ini: &Path, socket: &Path) -> Result<String> {
     let _guard = share_cache::emhttp_write_lock();
@@ -22,7 +30,7 @@ fn start_in(var_ini: &Path, socket: &Path) -> Result<String> {
     share_cache::emhttp_get(
         socket,
         &format!(
-            "cmdStartMover=Move&csrf_token={}",
+            "{START_MOVER_QUERY}&csrf_token={}",
             share_cache::urlencode(&csrf)
         ),
     )?;
@@ -40,15 +48,27 @@ pub struct MoverStatus {
     pub active: bool,
 }
 
-pub(crate) fn status_in(var_ini: &Path, pid_file: &Path) -> Result<MoverStatus> {
+/// A pid file left by a mover that died reads inactive.
+fn pid_alive(pid_file: &Path, proc: &Path) -> bool {
+    std::fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|t| t.trim().parse::<u32>().ok())
+        .is_some_and(|pid| proc.join(pid.to_string()).exists())
+}
+
+pub(crate) fn status_in(var_ini: &Path, pid_file: &Path, proc: &Path) -> Result<MoverStatus> {
     let text =
         std::fs::read_to_string(var_ini).map_err(|e| anyhow!("read {}: {e}", var_ini.display()))?;
     let flagged = share_cache::parse_ini(&text)
         .into_iter()
-        .any(|(_, kv)| kv.get("shareMoverActive").is_some_and(|v| v == "yes"));
+        .any(|(_, kv)| kv.get(MOVER_ACTIVE_KEY).is_some_and(|v| v == "yes"));
     Ok(MoverStatus {
-        active: flagged || pid_file.exists(),
+        active: flagged || pid_alive(pid_file, proc),
     })
+}
+
+pub(crate) fn status() -> Result<MoverStatus> {
+    status_in(Path::new(VAR_INI), Path::new(MOVER_PID), Path::new(PROC))
 }
 
 #[orca_struct(args)]
@@ -58,7 +78,7 @@ pub struct UnraidMoverStatusArgs {}
 /// Whether the mover is running.
 #[orca_tool(domain = "unraid", verb = "mover.status")]
 async fn unraid_mover_status(_args: UnraidMoverStatusArgs, _ctx: &ToolCtx) -> Result<MoverStatus> {
-    status_in(Path::new(VAR_INI), Path::new(MOVER_PID))
+    status()
 }
 
 #[orca_struct(args)]
@@ -90,7 +110,7 @@ pub struct MoverRunOutput {
 )]
 async fn unraid_mover_run(args: UnraidMoverRunArgs, ctx: &ToolCtx) -> Result<MoverRunOutput> {
     require_admin("unraid.mover.run", ctx.caller().as_ref())?;
-    let already_active = status_in(Path::new(VAR_INI), Path::new(MOVER_PID))?.active;
+    let already_active = status()?.active;
     let execute = !args.dry_run && !already_active;
     let applied = if execute {
         let runner =
@@ -112,16 +132,20 @@ mod tests {
     use crate::test_support::FakeRoot;
 
     #[test]
-    fn status_reads_the_emhttp_flag_and_the_pid_file() {
+    fn status_reads_the_emhttp_flag_and_a_live_pid() {
         let f = FakeRoot::new("mover");
-        let (ini, pid) = (f.path().join("var.ini"), f.path().join("mover.pid"));
-        f.write("var.ini", "shareMoverActive=\"no\"\n");
-        assert!(!status_in(&ini, &pid).unwrap().active);
+        let p = f.path();
+        let (ini, pid, proc) = (p.join("var.ini"), p.join("mover.pid"), p.join("proc"));
+        let active = || status_in(&ini, &pid, &proc).unwrap().active;
+        f.write("var.ini", "shareMoverActive=\"no\"\n").mkdir("proc");
+        assert!(!active());
         f.write("mover.pid", "123\n");
-        assert!(status_in(&ini, &pid).unwrap().active);
+        assert!(!active(), "a stale pid file reads inactive");
+        f.mkdir("proc/123");
+        assert!(active());
         std::fs::remove_file(&pid).unwrap();
         f.write("var.ini", "shareMoverActive=\"yes\"\n");
-        assert!(status_in(&ini, &pid).unwrap().active);
+        assert!(active());
     }
 
     #[test]

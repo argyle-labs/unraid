@@ -36,6 +36,8 @@ pub const ARRAY: &str = "array";
 pub const NONE: &str = "none";
 const TO_SECONDARY: &str = "primaryToSecondary";
 const TO_PRIMARY: &str = "secondaryToPrimary";
+const PAUSE_OPEN_FILES: &str =
+    "pause clients holding the share's files open (e.g. Time Machine backups; the mover skips open files)";
 
 #[orca_struct]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,7 +333,7 @@ fn safe_plan(share: &str, stranded: &LocationUsage, target: &Placement) -> Vec<S
     }
     vec![
         format!("unraid.share.update share={share} {staging}"),
-        "unraid.mover.run".into(),
+        format!("{PAUSE_OPEN_FILES}, then unraid.mover.run"),
         "unraid.mover.status (repeat until active=false)".into(),
         format!(
             "unraid.share.detail share={share} (until {} shows files=0)",
@@ -585,7 +587,7 @@ cachePool2=\"\"
             p.plan,
             [
                 "unraid.share.update share=tm primary=cache secondary=array moverAction=primaryToSecondary",
-                "unraid.mover.run",
+                "pause clients holding the share's files open (e.g. Time Machine backups; the mover skips open files), then unraid.mover.run",
                 "unraid.mover.status (repeat until active=false)",
                 "unraid.share.detail share=tm (until cache shows files=0)",
                 "unraid.share.update share=tm primary=array",
