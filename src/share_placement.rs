@@ -20,7 +20,9 @@
 //! stop seeing those files through `/mnt/user`.
 
 use std::collections::BTreeMap;
+use std::fs::DirEntry;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use plugin_toolkit::prelude::*;
 
@@ -152,60 +154,104 @@ fn read_disks(host: &Host) -> Result<(Vec<String>, Vec<String>)> {
     Ok((array, pools))
 }
 
+/// How long one walk of a share's files may run before it is abandoned.
+const WALK_LIMIT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    /// Every file's bytes, for `share.detail`.
+    Full,
+    /// Stop at the first file: enough to know a location is not empty.
+    FirstFile,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Walker {
+    walk: Walk,
+    deadline: Instant,
+}
+
+impl Walker {
+    fn new(walk: Walk) -> Self {
+        Self {
+            walk,
+            deadline: Instant::now() + WALK_LIMIT,
+        }
+    }
+}
+
+/// `None` for a path removed since it was listed.
+fn unless_vanished<T>(r: std::io::Result<T>, what: &str, path: &Path) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => bail!("{what} {}: {e}", path.display()),
+    }
+}
+
 /// Apparent bytes and regular-file count under `dir`, symlinks not followed.
-/// A missing `dir` holds nothing.
-fn tally(dir: &Path) -> Result<(u64, u64)> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
-        Err(e) => bail!("read {}: {e}", dir.display()),
-    };
+/// Anything missing, or removed mid-walk, holds nothing.
+fn tally(dir: &Path, w: Walker) -> Result<(u64, u64)> {
+    match unless_vanished(std::fs::read_dir(dir), "read", dir)? {
+        Some(entries) => tally_entries(dir, entries, w),
+        None => Ok((0, 0)),
+    }
+}
+
+fn tally_entries(
+    dir: &Path,
+    entries: impl IntoIterator<Item = std::io::Result<DirEntry>>,
+    w: Walker,
+) -> Result<(u64, u64)> {
     let (mut bytes, mut files) = (0, 0);
     for entry in entries {
-        let path = entry?.path();
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| anyhow!("stat {}: {e}", path.display()))?;
-        if meta.is_dir() {
-            let (b, f) = tally(&path)?;
-            bytes += b;
-            files += f;
+        if Instant::now() >= w.deadline {
+            bail!("walking {} took longer than {WALK_LIMIT:?}", dir.display());
+        }
+        let Some(entry) = unless_vanished(entry, "read", dir)? else {
+            continue;
+        };
+        let path = entry.path();
+        let Some(meta) = unless_vanished(std::fs::symlink_metadata(&path), "stat", &path)? else {
+            continue;
+        };
+        let (b, f) = if meta.is_dir() {
+            tally(&path, w)?
         } else {
-            bytes += meta.len();
-            files += 1;
+            (meta.len(), 1)
+        };
+        bytes += b;
+        files += f;
+        if w.walk == Walk::FirstFile && files > 0 {
+            break;
         }
     }
     Ok((bytes, files))
 }
 
-fn usage_in(
+/// What `share` holds on `location`, summed over `disks` (all array disks for
+/// `array`, else the pool itself).
+fn usage_of(
     mnt: &Path,
     share: &str,
-    array: &[String],
-    pools: &[String],
-) -> Result<Vec<LocationUsage>> {
-    let mut out: Vec<LocationUsage> = pools
-        .iter()
-        .map(|p| {
-            let (bytes, files) = tally(&mnt.join(p).join(share))?;
-            Ok(LocationUsage {
-                location: p.clone(),
-                bytes,
-                files,
-            })
-        })
-        .collect::<Result<_>>()?;
-    let mut on_array = LocationUsage {
-        location: ARRAY.into(),
+    location: &str,
+    disks: &[String],
+    w: Walker,
+) -> Result<LocationUsage> {
+    let mut usage = LocationUsage {
+        location: location.into(),
         bytes: 0,
         files: 0,
     };
-    for disk in array {
-        let (b, f) = tally(&mnt.join(disk).join(share))?;
-        on_array.bytes += b;
-        on_array.files += f;
+    for disk in disks {
+        let (b, f) = tally(&mnt.join(disk).join(share), w)?;
+        usage.bytes += b;
+        usage.files += f;
+        if w.walk == Walk::FirstFile && usage.files > 0 {
+            break;
+        }
     }
-    out.push(on_array);
-    Ok(out)
+    Ok(usage)
 }
 
 #[orca_struct]
@@ -237,7 +283,27 @@ fn live() -> Host<'static> {
     }
 }
 
-fn detail_in(host: &Host, share: &str) -> Result<(ShareDetail, Vec<String>)> {
+/// A share's placement settings and the disks and pools it may sit on.
+struct Share {
+    placement: Placement,
+    use_cache: String,
+    cache_pool: String,
+    cache_pool2: String,
+    array: Vec<String>,
+    pools: Vec<String>,
+}
+
+impl Share {
+    fn disks_of(&self, location: &str) -> Vec<String> {
+        if location == ARRAY {
+            self.array.clone()
+        } else {
+            vec![location.to_string()]
+        }
+    }
+}
+
+fn share_in(host: &Host, share: &str) -> Result<Share> {
     validate_share_name(share)?;
     let text = std::fs::read_to_string(host.shares_ini)
         .map_err(|e| anyhow!("read {}: {e}", host.shares_ini.display()))?;
@@ -252,15 +318,41 @@ fn detail_in(host: &Host, share: &str) -> Result<(ShareDetail, Vec<String>)> {
     let (use_cache, cache_pool, cache_pool2) =
         (get("useCache"), get("cachePool"), get("cachePool2"));
     let (array, pools) = read_disks(host)?;
-    let detail = ShareDetail {
-        share: share.into(),
+    Ok(Share {
         placement: Placement::from_settings(&use_cache, &cache_pool, &cache_pool2),
-        usage: usage_in(host.mnt, share, &array, &pools)?,
         use_cache,
         cache_pool,
         cache_pool2,
-    };
-    Ok((detail, pools))
+        array,
+        pools,
+    })
+}
+
+fn detail_in(host: &Host, share: &str) -> Result<ShareDetail> {
+    let s = share_in(host, share)?;
+    let w = Walker::new(Walk::Full);
+    let usage = s
+        .pools
+        .iter()
+        .map(String::as_str)
+        .chain([ARRAY])
+        .map(|loc| usage_of(host.mnt, share, loc, &s.disks_of(loc), w))
+        .collect::<Result<_>>()?;
+    Ok(ShareDetail {
+        share: share.into(),
+        placement: s.placement,
+        use_cache: s.use_cache,
+        cache_pool: s.cache_pool,
+        cache_pool2: s.cache_pool2,
+        usage,
+    })
+}
+
+/// The share's files are walked on a blocking thread.
+async fn off_reactor<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f).await?
 }
 
 #[orca_struct(args)]
@@ -274,10 +366,11 @@ pub struct UnraidShareDetailArgs {
 /// holds on each pool and on the array.
 #[orca_tool(domain = "unraid", verb = "share.detail")]
 async fn unraid_share_detail(args: UnraidShareDetailArgs, _ctx: &ToolCtx) -> Result<ShareDetail> {
-    Ok(detail_in(&live(), &args.share)?.0)
+    off_reactor(move || detail_in(&live(), &args.share)).await
 }
 
 #[orca_struct(args)]
+#[derive(Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidShareUpdateArgs {
     /// User share name (`/mnt/user/<share>`).
@@ -308,7 +401,7 @@ fn none() -> String {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareUpdateOutput {
-    pub current: ShareDetail,
+    pub current: Placement,
     pub target: Placement,
     /// The cfg fields set (or that would be).
     pub changes: Vec<String>,
@@ -321,13 +414,9 @@ pub struct ShareUpdateOutput {
 }
 
 /// The steps that empty `stranded` into the target before applying it.
-fn safe_plan(
-    args: &UnraidShareUpdateArgs,
-    stranded: &LocationUsage,
-    target: &Placement,
-) -> Vec<String> {
+fn safe_plan(args: &UnraidShareUpdateArgs, stranded: &str, target: &Placement) -> Vec<String> {
     let share = &args.share;
-    let staging = if stranded.location == ARRAY {
+    let staging = if stranded == ARRAY {
         format!(
             "primary={} secondary={ARRAY} moverAction={TO_PRIMARY}",
             target.primary
@@ -335,24 +424,21 @@ fn safe_plan(
     } else {
         format!(
             "primary={} secondary={} moverAction={TO_SECONDARY}",
-            stranded.location, target.primary
+            stranded, target.primary
         )
     };
     vec![
         format!("unraid.share.update share={share} {staging}"),
         format!("{PAUSE_OPEN_FILES}, then unraid.mover.run"),
         "unraid.mover.status (repeat until active=false)".into(),
-        format!(
-            "unraid.share.detail share={share} (until {} shows files=0)",
-            stranded.location
-        ),
+        format!("unraid.share.detail share={share} (until {stranded} shows files=0)"),
         same_update(args),
     ]
 }
 
 #[derive(Debug)]
 struct Planned {
-    current: ShareDetail,
+    current: Placement,
     target: Placement,
     req: ShareCacheRequest,
     op: PrivilegedOp,
@@ -378,13 +464,14 @@ fn same_update(args: &UnraidShareUpdateArgs) -> String {
 /// `mover_active` refuses any change: a placement flipped mid-move leaves the
 /// mover working against settings it did not start with.
 fn plan_in(host: &Host, args: &UnraidShareUpdateArgs, mover_active: bool) -> Result<Planned> {
-    let (current, pools) = detail_in(host, &args.share)?;
+    let share = share_in(host, &args.share)?;
+    let current = share.placement.clone();
     let target = Placement {
         primary: args.primary.clone(),
         secondary: args.secondary.clone(),
         mover_action: args.mover_action.clone(),
     };
-    let (use_cache, pool, pool2) = target.to_settings(&pools)?;
+    let (use_cache, pool, pool2) = target.to_settings(&share.pools)?;
     let req = ShareCacheRequest::new(&args.share, Some(use_cache), pool.as_deref(), None)?
         .with_cache_pool2(pool2.as_deref())?;
     let op = PrivilegedOp::SetShareCache {
@@ -408,27 +495,28 @@ fn plan_in(host: &Host, args: &UnraidShareUpdateArgs, mover_active: bool) -> Res
         });
     }
     let allowed = target.locations();
-    let stranded: Vec<&LocationUsage> = current
-        .usage
-        .iter()
-        .filter(|u| u.files > 0 && !allowed.contains(&u.location.as_str()))
-        .collect();
+    let w = Walker::new(Walk::FirstFile);
+    let mut stranded = Vec::new();
+    for loc in share.pools.iter().map(String::as_str).chain([ARRAY]) {
+        if !allowed.contains(&loc)
+            && usage_of(host.mnt, &args.share, loc, &share.disks_of(loc), w)?.files > 0
+        {
+            stranded.push(loc);
+        }
+    }
     let (blocked, plan) = match stranded.as_slice() {
         [] => (None, Vec::new()),
         [one] => (
             Some(format!(
-                "{} files ({} bytes) of '{}' are on {}, which the target placement does not use",
-                one.files, one.bytes, args.share, one.location
+                "'{}' has files on {one}, which the target placement does not use",
+                args.share
             )),
             safe_plan(args, one, &target),
         ),
         many => bail!(
             "'{}' has files on {}; move them onto one location before changing placement",
             args.share,
-            many.iter()
-                .map(|u| u.location.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            many.join(", ")
         ),
     };
     Ok(Planned {
@@ -455,8 +543,8 @@ async fn unraid_share_update(
     ctx: &ToolCtx,
 ) -> Result<ShareUpdateOutput> {
     require_admin("unraid.share.update", ctx.caller().as_ref())?;
-    let mover_active = crate::mover::status()?.active;
-    let p = plan_in(&live(), &args, mover_active)?;
+    let a = args.clone();
+    let p = off_reactor(move || plan_in(&live(), &a, crate::mover::status()?.active)).await?;
     let executed = !args.dry_run && p.blocked.is_none();
     let applied = if executed {
         let runner =
@@ -607,12 +695,7 @@ cachePool2=\"\"
             .write("mnt/disk1/tm/x", "123")
             .write("mnt/disk2/tm/y/z", "12")
             .write("mnt/disk1/other/q", "999");
-        let (d, pools) = with_host(&f, |h| detail_in(h, "tm")).unwrap();
-        assert_eq!(
-            pools,
-            ["cache", "nvme"],
-            "cache2 is a member of the cache pool"
-        );
+        let d = with_host(&f, |h| detail_in(h, "tm")).unwrap();
         assert_eq!(d.placement, placement("cache", NONE, NONE));
         let u = |loc: &str, bytes, files| LocationUsage {
             location: loc.into(),
@@ -637,6 +720,44 @@ cachePool2=\"\"
     }
 
     #[test]
+    fn a_file_removed_mid_walk_is_skipped() {
+        let f = fake();
+        f.write("mnt/cache/tm/keep", "12")
+            .write("mnt/cache/tm/gone", "123");
+        let dir = f.path().join("mnt/cache/tm");
+        let listed: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        std::fs::remove_file(dir.join("gone")).unwrap();
+        let w = Walker::new(Walk::Full);
+        assert_eq!(tally_entries(&dir, listed, w).unwrap(), (2, 1));
+    }
+
+    #[test]
+    fn the_strand_check_stops_at_the_first_file() {
+        let f = fake();
+        f.write("mnt/disk1/tm/a/1", "1")
+            .write("mnt/disk1/tm/b", "1")
+            .write("mnt/disk2/tm/c", "1");
+        let mnt = f.path().join("mnt");
+        let disks = ["disk1".to_string(), "disk2".to_string()];
+        let u = usage_of(&mnt, "tm", ARRAY, &disks, Walker::new(Walk::FirstFile)).unwrap();
+        assert_eq!(u.files, 1);
+        let u = usage_of(&mnt, "tm", ARRAY, &disks, Walker::new(Walk::Full)).unwrap();
+        assert_eq!(u.files, 3);
+    }
+
+    #[test]
+    fn a_walk_past_its_deadline_fails() {
+        let f = fake();
+        f.write("mnt/cache/tm/a", "1");
+        let w = Walker {
+            walk: Walk::Full,
+            deadline: Instant::now(),
+        };
+        let e = tally(&f.path().join("mnt/cache/tm"), w).unwrap_err();
+        assert!(e.to_string().contains("took longer than"), "{e}");
+    }
+
+    #[test]
     fn detail_refuses_an_unknown_share() {
         let f = fake();
         let e = with_host(&f, |h| detail_in(h, "media")).unwrap_err();
@@ -648,10 +769,9 @@ cachePool2=\"\"
         let f = fake();
         f.write("mnt/cache/tm/band", "1234");
         let p = with_host(&f, |h| plan_in(h, &update(ARRAY, NONE, NONE), false)).unwrap();
-        assert!(
-            p.blocked
-                .unwrap()
-                .contains("1 files (4 bytes) of 'tm' are on cache")
+        assert_eq!(
+            p.blocked.as_deref(),
+            Some("'tm' has files on cache, which the target placement does not use")
         );
         assert_eq!(
             p.plan,
