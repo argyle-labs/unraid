@@ -723,6 +723,8 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
             require_empty,
         } => {
             use crate::share_cache::{ShareCacheRequest, apply};
+            // A file landing between this walk and the write below is not
+            // caught; emhttp's lock covers only the mover check.
             let (s, disks) = (share.clone(), require_empty.clone());
             crate::share_placement::off_reactor(share, move || {
                 crate::share_placement::require_empty(&s, &disks)
