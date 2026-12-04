@@ -1,5 +1,6 @@
-//! `unraid.share.cache` / `unraid.share.cache.set` — per-share cache tiering:
-//! `shareUseCache`, `shareCachePool` and `shareFloor`.
+//! `unraid.share.cache` — per-share cache tiering: `shareUseCache`,
+//! `shareCachePool` and `shareFloor` — and the emhttp write path
+//! `unraid.share.update` uses to set them.
 //!
 //! The GraphQL `Share` type carries only a `cache` boolean and `floor`, with no
 //! cache mode or pool, and the API has no share mutation. Reads therefore come
@@ -15,17 +16,12 @@
 //! the share's current values from `shares.ini` with only the changed ones
 //! replaced. The share's persisted cfg is snapshotted before and after to
 //! verify: the requested keys changed and nothing else did.
-//!
-//! Executes by default; `dryRun: true` only reports. Admin is required for
-//! both (see [`crate::authz`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use plugin_toolkit::prelude::*;
 
-use crate::authz::require_admin;
-use crate::docker_adopt::privileged::{self, PrivilegedOp};
 use crate::docker_adopt::safefs;
 use crate::smb_share_write::validate_share_name;
 
@@ -412,113 +408,10 @@ async fn unraid_share_cache(
     })
 }
 
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
-pub struct UnraidShareCacheSetArgs {
-    /// User share name (`/mnt/user/<share>`).
-    #[arg(long)]
-    pub share: String,
-    /// no | yes | only | prefer.
-    #[arg(long)]
-    #[serde(default)]
-    pub use_cache: Option<String>,
-    /// Pool the share caches to.
-    #[arg(long)]
-    #[serde(default)]
-    pub cache_pool: Option<String>,
-    /// Minimum free space in KiB.
-    #[arg(long)]
-    #[serde(default)]
-    pub floor_kib: Option<u64>,
-    /// Only report what would change.
-    #[arg(long, default_value_t = false)]
-    #[serde(default)]
-    pub dry_run: bool,
-}
-
-#[orca_struct]
-#[derive(Debug, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct ShareCacheSetOutput {
-    /// The share's settings as emhttp currently has them.
-    pub current: ShareCache,
-    /// The fields set (or that would be).
-    pub changes: Vec<String>,
-    /// The root side's report, verified against the share cfg; empty for a dry run.
-    pub applied: String,
-    pub executed: bool,
-}
-
-pub(crate) fn op_for(args: &UnraidShareCacheSetArgs) -> Result<(ShareCacheRequest, PrivilegedOp)> {
-    let req = ShareCacheRequest::new(
-        &args.share,
-        args.use_cache.as_deref(),
-        args.cache_pool.as_deref(),
-        args.floor_kib,
-    )?;
-    let op = PrivilegedOp::SetShareCache {
-        share: args.share.clone(),
-        use_cache: args.use_cache.clone(),
-        cache_pool: args.cache_pool.clone(),
-        cache_pool2: None,
-        floor_kib: args.floor_kib,
-    };
-    Ok((req, op))
-}
-
-/// Validate `args` against the share as emhttp has it, so an unknown share or
-/// a cached mode without a pool fails in the dry run.
-pub(crate) fn plan_in(
-    ini: &Path,
-    args: &UnraidShareCacheSetArgs,
-) -> Result<(ShareCache, ShareCacheRequest, PrivilegedOp)> {
-    let (req, op) = op_for(args)?;
-    let current = list_in(ini, Some(&req.share))?.remove(0);
-    let mode = req.use_cache.as_deref().unwrap_or(&current.use_cache);
-    let pool = req.cache_pool.as_deref().unwrap_or(&current.cache_pool);
-    if mode != "no" && pool.is_empty() {
-        bail!("useCache '{mode}' needs a cachePool");
-    }
-    Ok((current, req, op))
-}
-
-/// Set a share's cache mode, pool and/or floor, live through emhttp.
-/// `dryRun: true` only reports; admin is required for both.
-#[orca_tool(
-    domain = "unraid",
-    verb = "share.cache.set",
-    role = "admin",
-    execute_gated = false,
-    reaches = ["privileged.apply"]
-)]
-async fn unraid_share_cache_set(
-    args: UnraidShareCacheSetArgs,
-    ctx: &ToolCtx,
-) -> Result<ShareCacheSetOutput> {
-    require_admin("unraid.share.cache.set", ctx.caller().as_ref())?;
-    let (current, req, op) = plan_in(Path::new(SHARES_INI), &args)?;
-    let applied = if !args.dry_run {
-        let runner =
-            privileged::runner().ok_or_else(|| anyhow!(privileged::missing_runner_blocker()))?;
-        runner.run(&op).await?
-    } else {
-        String::new()
-    };
-    Ok(ShareCacheSetOutput {
-        current,
-        changes: req
-            .cfg_updates()
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect(),
-        applied,
-        executed: !args.dry_run,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::docker_adopt::privileged::{self, PrivilegedOp};
     use crate::test_support::FakeRoot;
     use std::fs;
 
@@ -534,21 +427,6 @@ useCache=\"no\"
 cachePool=\"\"
 floor=\"\"
 ";
-
-    fn args(
-        share: &str,
-        mode: Option<&str>,
-        pool: Option<&str>,
-        floor: Option<u64>,
-    ) -> UnraidShareCacheSetArgs {
-        UnraidShareCacheSetArgs {
-            share: share.into(),
-            use_cache: mode.map(Into::into),
-            cache_pool: pool.map(Into::into),
-            floor_kib: floor,
-            dry_run: true,
-        }
-    }
 
     fn fake() -> FakeRoot {
         let f = FakeRoot::new("sharecache");
@@ -590,26 +468,6 @@ floor=\"\"
         }
         assert!(ShareCacheRequest::new("../x", None, None, Some(1)).is_err());
         assert!(ShareCacheRequest::new("pbs", Some("yes"), Some("nvme_2"), Some(0)).is_ok());
-    }
-
-    #[test]
-    fn plan_refuses_unknown_share_and_cache_without_pool() {
-        let f = fake();
-        let ini = f.path().join("shares.ini");
-        let e = plan_in(&ini, &args("media", None, None, Some(1)))
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("no share 'media'"), "{e}");
-        let e = plan_in(&ini, &args("pbs", Some("yes"), None, None))
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("needs a cachePool"), "{e}");
-        let (cur, req, _) = plan_in(&ini, &args("appdata", Some("prefer"), None, None)).unwrap();
-        assert_eq!(cur.cache_pool, "cache");
-        assert_eq!(
-            req.cfg_updates(),
-            vec![("shareUseCache", "prefer".to_string())]
-        );
     }
 
     /// A fake emhttpd: records the request line and rewrites `pbs.cfg` (and
@@ -820,7 +678,14 @@ shareCaseSensitive=\"auto\"
 
     #[test]
     fn op_round_trips_and_is_root_only() {
-        let (_, op) = op_for(&args("pbs", None, None, Some(5))).unwrap();
+        let op = PrivilegedOp::SetShareCache {
+            share: "pbs".into(),
+            use_cache: None,
+            cache_pool: None,
+            cache_pool2: None,
+            floor_kib: Some(5),
+            require_empty: Vec::new(),
+        };
         let v = plugin_toolkit::serde_json::to_value(&op).unwrap();
         assert_eq!(v["op"], "set_share_cache");
         assert_eq!(v["payload"]["floor_kib"], 5);
@@ -828,18 +693,5 @@ shareCaseSensitive=\"auto\"
         let group = "docker:x:281:orca\n";
         assert!(privileged::authorize(&op, 0, passwd, group).is_ok());
         assert!(privileged::authorize(&op, 1000, passwd, group).is_err());
-    }
-
-    #[test]
-    fn dry_run_requires_admin() {
-        for role in [Some("user"), None] {
-            let ctx = crate::authz::test_ctx(role);
-            let e = plugin_toolkit::reactor::block_on(unraid_share_cache_set(
-                args("pbs", None, None, Some(1)),
-                &ctx,
-            ))
-            .unwrap_err();
-            assert!(e.to_string().contains("unraid.share.cache.set: "), "{e}");
-        }
     }
 }

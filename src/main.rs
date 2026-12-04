@@ -81,7 +81,6 @@ mod tests {
             "nfs.fsids",
             "parity.control",
             "share.cache",
-            "share.cache.set",
             "smb.share.set",
             "vm.autostart",
             "vm.availability",
