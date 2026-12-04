@@ -131,6 +131,8 @@ pub struct LocationUsage {
     pub location: String,
     pub bytes: u64,
     pub files: u64,
+    /// The walk hit its time limit: `bytes` and `files` are a lower bound.
+    pub truncated: bool,
 }
 
 /// Array disk names and pool names. `disks.ini` lists every device of a
@@ -173,6 +175,7 @@ enum Walk {
 struct Walker {
     walk: Walk,
     deadline: Instant,
+    now: fn() -> Instant,
 }
 
 impl Walker {
@@ -180,7 +183,21 @@ impl Walker {
         Self {
             walk,
             deadline: Instant::now() + WALK_LIMIT,
+            now: Instant::now,
         }
+    }
+
+    /// Past the deadline a `Full` walk marks `counts` truncated; a
+    /// `FirstFile` walk fails.
+    fn out_of_time(&self, dir: &Path, counts: &mut Tally) -> Result<bool> {
+        if (self.now)() < self.deadline {
+            return Ok(false);
+        }
+        if self.walk == Walk::FirstFile {
+            bail!("walking {} took longer than {WALK_LIMIT:?}", dir.display());
+        }
+        counts.truncated = true;
+        Ok(true)
     }
 }
 
@@ -193,18 +210,30 @@ fn unless_vanished<T>(r: std::io::Result<T>, what: &str, path: &Path) -> Result<
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Tally {
+    bytes: u64,
+    files: u64,
+    truncated: bool,
+}
+
 /// Apparent bytes and regular-file count under `root`, symlinks not
 /// followed. Anything missing, or removed mid-walk, holds nothing. Pending
 /// directories sit on an explicit stack, so tree depth never grows the
 /// thread's stack.
-fn tally(root: &Path, w: Walker) -> Result<(u64, u64)> {
-    let mut counts = (0, 0);
+/// A `Full` walk past its deadline stops with what it counted so far; a
+/// `FirstFile` walk fails, since "no file found" would not be an answer.
+fn tally(root: &Path, w: Walker) -> Result<Tally> {
+    let mut counts = Tally::default();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
+        if w.out_of_time(&dir, &mut counts)? {
+            break;
+        }
         if let Some(entries) = unless_vanished(std::fs::read_dir(&dir), "read", &dir)? {
             tally_entries(&dir, entries, w, &mut counts, &mut dirs)?;
         }
-        if w.walk == Walk::FirstFile && counts.1 > 0 {
+        if counts.truncated || (w.walk == Walk::FirstFile && counts.files > 0) {
             break;
         }
     }
@@ -216,12 +245,12 @@ fn tally_entries(
     dir: &Path,
     entries: impl IntoIterator<Item = std::io::Result<DirEntry>>,
     w: Walker,
-    counts: &mut (u64, u64),
+    counts: &mut Tally,
     dirs: &mut Vec<PathBuf>,
 ) -> Result<()> {
     for entry in entries {
-        if Instant::now() >= w.deadline {
-            bail!("walking {} took longer than {WALK_LIMIT:?}", dir.display());
+        if w.out_of_time(dir, counts)? {
+            break;
         }
         let Some(entry) = unless_vanished(entry, "read", dir)? else {
             continue;
@@ -234,8 +263,8 @@ fn tally_entries(
             dirs.push(path);
             continue;
         }
-        counts.0 += meta.len();
-        counts.1 += 1;
+        counts.bytes += meta.len();
+        counts.files += 1;
         if w.walk == Walk::FirstFile {
             break;
         }
@@ -256,11 +285,13 @@ fn usage_of(
         location: location.into(),
         bytes: 0,
         files: 0,
+        truncated: false,
     };
     for disk in disks {
-        let (b, f) = tally(&mnt.join(disk).join(share), w)?;
-        usage.bytes += b;
-        usage.files += f;
+        let t = tally(&mnt.join(disk).join(share), w)?;
+        usage.bytes += t.bytes;
+        usage.files += t.files;
+        usage.truncated |= t.truncated;
         if w.walk == Walk::FirstFile && usage.files > 0 {
             break;
         }
@@ -343,8 +374,11 @@ fn share_in(host: &Host, share: &str) -> Result<Share> {
 }
 
 fn detail_in(host: &Host, share: &str) -> Result<ShareDetail> {
+    detail_with(host, share, Walker::new(Walk::Full))
+}
+
+fn detail_with(host: &Host, share: &str, w: Walker) -> Result<ShareDetail> {
     let s = share_in(host, share)?;
-    let w = Walker::new(Walk::Full);
     let usage = s
         .pools
         .iter()
@@ -375,7 +409,7 @@ fn require_empty_in(mnt: &Path, share: &str, disks: &[String]) -> Result<()> {
         if disk.is_empty() || disk.contains('/') || disk.starts_with('.') {
             bail!("invalid disk name '{disk}'");
         }
-        if tally(&mnt.join(disk).join(share), w)?.1 > 0 {
+        if tally(&mnt.join(disk).join(share), w)?.files > 0 {
             bail!(
                 "'{share}' has files on {disk}, which the new placement does not use; nothing was changed"
             );
@@ -757,6 +791,7 @@ cachePool2=\"\"
             location: loc.into(),
             bytes,
             files,
+            truncated: false,
         };
         assert_eq!(
             d.usage,
@@ -783,7 +818,7 @@ cachePool2=\"\"
         let dir = f.path().join("mnt/cache/tm");
         let listed: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         std::fs::remove_file(dir.join("gone")).unwrap();
-        let (mut counts, mut dirs) = ((0, 0), Vec::new());
+        let (mut counts, mut dirs) = (Tally::default(), Vec::new());
         tally_entries(
             &dir,
             listed,
@@ -792,7 +827,7 @@ cachePool2=\"\"
             &mut dirs,
         )
         .unwrap();
-        assert_eq!((counts, dirs.len()), ((2, 1), 0));
+        assert_eq!((counts.bytes, counts.files, dirs.len()), (2, 1, 0));
     }
 
     #[test]
@@ -810,15 +845,51 @@ cachePool2=\"\"
     }
 
     #[test]
-    fn a_walk_past_its_deadline_fails() {
+    fn a_first_file_walk_past_its_deadline_fails() {
         let f = fake();
         f.write("mnt/cache/tm/a", "1");
         let w = Walker {
-            walk: Walk::Full,
+            walk: Walk::FirstFile,
             deadline: Instant::now(),
+            now: Instant::now,
         };
         let e = tally(&f.path().join("mnt/cache/tm"), w).unwrap_err();
         assert!(e.to_string().contains("took longer than"), "{e}");
+    }
+
+    /// A clock that reads one second later on every call.
+    fn ticking() -> Instant {
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static START: OnceLock<Instant> = OnceLock::new();
+        static TICKS: AtomicU64 = AtomicU64::new(0);
+        *START.get_or_init(Instant::now)
+            + Duration::from_secs(TICKS.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[test]
+    fn a_full_walk_past_its_deadline_returns_partial_usage() {
+        let f = fake();
+        f.write("mnt/cache/tm/a", "1")
+            .write("mnt/cache/tm/b", "22")
+            .write("mnt/cache/tm/c", "333");
+        let w = Walker {
+            walk: Walk::Full,
+            deadline: ticking() + Duration::from_secs(4),
+            now: ticking,
+        };
+        let u = usage_of(&f.path().join("mnt"), "tm", "cache", &["cache".into()], w).unwrap();
+        assert!(u.truncated);
+        assert_eq!(u.files, 2);
+        let w = Walker {
+            walk: Walk::Full,
+            deadline: Instant::now(),
+            now: Instant::now,
+        };
+        with_host(&f, |h| {
+            let d = detail_with(h, "tm", w).unwrap();
+            assert!(d.usage.iter().all(|u| u.truncated && u.files == 0), "{d:?}");
+        });
     }
 
     #[test]
@@ -960,7 +1031,7 @@ cachePool2=\"\"
             .unwrap()
             .join()
             .unwrap();
-        assert_eq!(t, (1, 1));
+        assert_eq!((t.bytes, t.files), (1, 1));
     }
 
     #[tokio::test(start_paused = true)]
