@@ -15,10 +15,13 @@
 //!
 //! Writes go through [`PrivilegedOp::SetShareCache`], the verified
 //! `cmdEditShare` path, which re-checks as root that the dropped disks and
-//! pools are still empty right before writing. A placement that would leave files on a location the share no longer
-//! uses is refused with a plan: point the mover at that location, run it, and
-//! apply the placement once the location is empty. Unraid itself would just
-//! stop seeing those files through `/mnt/user`.
+//! pools are still empty right before writing.
+//!
+//! `/mnt/user` combines every disk and pool, so files on a location the
+//! placement no longer names stay visible there, but the mover only moves
+//! between the primary and secondary: they are left where they are. Such a
+//! placement is refused with a plan: point the mover at that location, run it,
+//! and apply the placement once the location is empty.
 
 use std::collections::BTreeMap;
 use std::fs::DirEntry;
