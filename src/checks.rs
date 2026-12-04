@@ -6,7 +6,7 @@
 //! (`shutdownTimeout`) is missing or too high — and since `/var/log/syslog` is
 //! tmpfs, the power-cycle needed to recover erases the record of what hung.
 //!
-//! This provider runs **on the Unraid peer** (like raccoon reads local sysfs),
+//! This provider runs **on the Unraid peer** (like penguin reads local sysfs),
 //! so host-local flash config (`/boot/config/*.cfg`) and `/proc` are read and
 //! written directly. The GraphQL client is used only for array/docker/vm state
 //! the API exposes. Everything is synchronous except the GraphQL check, whose
