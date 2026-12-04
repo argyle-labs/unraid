@@ -425,14 +425,48 @@ fn require_empty_in(mnt: &Path, share: &str, disks: &[String]) -> Result<()> {
 /// Headroom past [`WALK_LIMIT`] for the work around the walk itself.
 const WALK_SLACK: Duration = Duration::from_secs(15);
 
+/// Locations with a walk still running on a blocking thread, including walks
+/// the caller stopped waiting for: a timed-out walk's thread stays blocked on
+/// the wedged disk, so a new walk of it is refused rather than piling up.
+static WALKING: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Holds `location` in [`WALKING`] until the walk's thread returns.
+struct Walking(String);
+
+impl Walking {
+    fn claim(location: &str) -> Result<Self> {
+        let mut walking = WALKING.lock().unwrap_or_else(|e| e.into_inner());
+        if !walking.insert(location.to_string()) {
+            bail!("a previous walk of {location} is still running (disk may be unresponsive)");
+        }
+        Ok(Self(location.to_string()))
+    }
+}
+
+impl Drop for Walking {
+    fn drop(&mut self) {
+        WALKING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
 /// The share's files are walked on a blocking thread. A `stat` hung on a
 /// wedged disk never reaches the walk's own deadline check, so the caller
 /// stops waiting after [`WALK_LIMIT`] plus slack regardless.
 pub(crate) async fn off_reactor<T: Send + 'static>(
+    location: &str,
     f: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    let walking = Walking::claim(location)?;
     within(WALK_LIMIT + WALK_SLACK, async {
-        tokio::task::spawn_blocking(f).await?
+        tokio::task::spawn_blocking(move || {
+            let _walking = walking;
+            f()
+        })
+        .await?
     })
     .await
 }
@@ -454,7 +488,8 @@ pub struct UnraidShareDetailArgs {
 /// holds on each pool and on the array.
 #[orca_tool(domain = "unraid", verb = "share.detail")]
 async fn unraid_share_detail(args: UnraidShareDetailArgs, _ctx: &ToolCtx) -> Result<ShareDetail> {
-    off_reactor(move || detail_in(&live(), &args.share)).await
+    let share = args.share.clone();
+    off_reactor(&share, move || detail_in(&live(), &args.share)).await
 }
 
 #[orca_struct(args)]
@@ -670,7 +705,10 @@ async fn unraid_share_update(
 ) -> Result<ShareUpdateOutput> {
     require_admin("unraid.share.update", ctx.caller().as_ref())?;
     let a = args.clone();
-    let p = off_reactor(move || plan_in(&live(), &a, crate::mover::status()?.active)).await?;
+    let p = off_reactor(&args.share, move || {
+        plan_in(&live(), &a, crate::mover::status()?.active)
+    })
+    .await?;
     let executed = !args.dry_run && p.blocked.is_none();
     let applied = if executed {
         let runner =
@@ -1085,6 +1123,28 @@ cachePool2=\"\"
             .await
             .unwrap_err();
         assert!(e.to_string().contains("did not finish within"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_walk_still_running_refuses_another_of_the_same_location() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let first = tokio::spawn(off_reactor("stuck-share", move || {
+            wait.recv().ok();
+            Ok(())
+        }));
+        while !WALKING.lock().unwrap().contains("stuck-share") {
+            tokio::task::yield_now().await;
+        }
+        let e = off_reactor("stuck-share", || Ok(())).await.unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("a previous walk of stuck-share is still running"),
+            "{e}"
+        );
+        off_reactor("other-share", || Ok(())).await.unwrap();
+        release.send(()).unwrap();
+        first.await.unwrap().unwrap();
+        off_reactor("stuck-share", || Ok(())).await.unwrap();
     }
 
     #[test]

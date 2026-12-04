@@ -724,7 +724,7 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
         } => {
             use crate::share_cache::{ShareCacheRequest, apply};
             let (s, disks) = (share.clone(), require_empty.clone());
-            crate::share_placement::off_reactor(move || {
+            crate::share_placement::off_reactor(share, move || {
                 crate::share_placement::require_empty(&s, &disks)
             })
             .await?;
