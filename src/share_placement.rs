@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::DirEntry;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use plugin_toolkit::prelude::*;
@@ -193,21 +193,32 @@ fn unless_vanished<T>(r: std::io::Result<T>, what: &str, path: &Path) -> Result<
     }
 }
 
-/// Apparent bytes and regular-file count under `dir`, symlinks not followed.
-/// Anything missing, or removed mid-walk, holds nothing.
-fn tally(dir: &Path, w: Walker) -> Result<(u64, u64)> {
-    match unless_vanished(std::fs::read_dir(dir), "read", dir)? {
-        Some(entries) => tally_entries(dir, entries, w),
-        None => Ok((0, 0)),
+/// Apparent bytes and regular-file count under `root`, symlinks not
+/// followed. Anything missing, or removed mid-walk, holds nothing. Pending
+/// directories sit on an explicit stack, so tree depth never grows the
+/// thread's stack.
+fn tally(root: &Path, w: Walker) -> Result<(u64, u64)> {
+    let mut counts = (0, 0);
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        if let Some(entries) = unless_vanished(std::fs::read_dir(&dir), "read", &dir)? {
+            tally_entries(&dir, entries, w, &mut counts, &mut dirs)?;
+        }
+        if w.walk == Walk::FirstFile && counts.1 > 0 {
+            break;
+        }
     }
+    Ok(counts)
 }
 
+/// Adds `dir`'s files to `counts` and pushes its subdirectories onto `dirs`.
 fn tally_entries(
     dir: &Path,
     entries: impl IntoIterator<Item = std::io::Result<DirEntry>>,
     w: Walker,
-) -> Result<(u64, u64)> {
-    let (mut bytes, mut files) = (0, 0);
+    counts: &mut (u64, u64),
+    dirs: &mut Vec<PathBuf>,
+) -> Result<()> {
     for entry in entries {
         if Instant::now() >= w.deadline {
             bail!("walking {} took longer than {WALK_LIMIT:?}", dir.display());
@@ -219,18 +230,17 @@ fn tally_entries(
         let Some(meta) = unless_vanished(std::fs::symlink_metadata(&path), "stat", &path)? else {
             continue;
         };
-        let (b, f) = if meta.is_dir() {
-            tally(&path, w)?
-        } else {
-            (meta.len(), 1)
-        };
-        bytes += b;
-        files += f;
-        if w.walk == Walk::FirstFile && files > 0 {
+        if meta.is_dir() {
+            dirs.push(path);
+            continue;
+        }
+        counts.0 += meta.len();
+        counts.1 += 1;
+        if w.walk == Walk::FirstFile {
             break;
         }
     }
-    Ok((bytes, files))
+    Ok(())
 }
 
 /// What `share` holds on `location`, summed over `disks` (all array disks for
@@ -773,8 +783,16 @@ cachePool2=\"\"
         let dir = f.path().join("mnt/cache/tm");
         let listed: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         std::fs::remove_file(dir.join("gone")).unwrap();
-        let w = Walker::new(Walk::Full);
-        assert_eq!(tally_entries(&dir, listed, w).unwrap(), (2, 1));
+        let (mut counts, mut dirs) = ((0, 0), Vec::new());
+        tally_entries(
+            &dir,
+            listed,
+            Walker::new(Walk::Full),
+            &mut counts,
+            &mut dirs,
+        )
+        .unwrap();
+        assert_eq!((counts, dirs.len()), ((2, 1), 0));
     }
 
     #[test]
@@ -928,6 +946,21 @@ cachePool2=\"\"
                 "unraid.share.update share=tm primary=cache secondary=array moverAction=primaryToSecondary",
             ]
         );
+    }
+
+    #[test]
+    fn a_deep_tree_walks_on_a_small_stack() {
+        let f = fake();
+        let rel = format!("mnt/cache/tm{}", "/d".repeat(400));
+        f.write(&format!("{rel}/leaf"), "1");
+        let root = f.path().join("mnt/cache/tm");
+        let t = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || tally(&root, Walker::new(Walk::Full)).unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(t, (1, 1));
     }
 
     #[tokio::test(start_paused = true)]
