@@ -374,11 +374,25 @@ fn require_empty_in(mnt: &Path, share: &str, disks: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The share's files are walked on a blocking thread.
-async fn off_reactor<T: Send + 'static>(
+/// Headroom past [`WALK_LIMIT`] for the work around the walk itself.
+const WALK_SLACK: Duration = Duration::from_secs(15);
+
+/// The share's files are walked on a blocking thread. A `stat` hung on a
+/// wedged disk never reaches the walk's own deadline check, so the caller
+/// stops waiting after [`WALK_LIMIT`] plus slack regardless.
+pub(crate) async fn off_reactor<T: Send + 'static>(
     f: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(f).await?
+    within(WALK_LIMIT + WALK_SLACK, async {
+        tokio::task::spawn_blocking(f).await?
+    })
+    .await
+}
+
+async fn within<T>(limit: Duration, work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(limit, work)
+        .await
+        .map_err(|_| anyhow!("walking the share's files did not finish within {limit:?}"))?
 }
 
 #[orca_struct(args)]
@@ -914,6 +928,14 @@ cachePool2=\"\"
                 "unraid.share.update share=tm primary=cache secondary=array moverAction=primaryToSecondary",
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_walk_still_answers_at_the_limit() {
+        let e = within(WALK_LIMIT, std::future::pending::<Result<()>>())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("did not finish within"), "{e}");
     }
 
     #[test]
