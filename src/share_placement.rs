@@ -36,8 +36,7 @@ pub const ARRAY: &str = "array";
 pub const NONE: &str = "none";
 const TO_SECONDARY: &str = "primaryToSecondary";
 const TO_PRIMARY: &str = "secondaryToPrimary";
-const PAUSE_OPEN_FILES: &str =
-    "pause clients holding the share's files open (e.g. Time Machine backups; the mover skips open files)";
+const PAUSE_OPEN_FILES: &str = "pause clients holding the share's files open (e.g. Time Machine backups; the mover skips open files)";
 
 #[orca_struct]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,7 +308,12 @@ pub struct ShareUpdateOutput {
 }
 
 /// The steps that empty `stranded` into the target before applying it.
-fn safe_plan(share: &str, stranded: &LocationUsage, target: &Placement) -> Vec<String> {
+fn safe_plan(
+    args: &UnraidShareUpdateArgs,
+    stranded: &LocationUsage,
+    target: &Placement,
+) -> Vec<String> {
+    let share = &args.share;
     let staging = if stranded.location == ARRAY {
         format!(
             "primary={} secondary={ARRAY} moverAction={TO_PRIMARY}",
@@ -321,16 +325,6 @@ fn safe_plan(share: &str, stranded: &LocationUsage, target: &Placement) -> Vec<S
             stranded.location, target.primary
         )
     };
-    let mut final_step = format!(
-        "unraid.share.update share={share} primary={}",
-        target.primary
-    );
-    if target.secondary != NONE {
-        final_step += &format!(
-            " secondary={} moverAction={}",
-            target.secondary, target.mover_action
-        );
-    }
     vec![
         format!("unraid.share.update share={share} {staging}"),
         format!("{PAUSE_OPEN_FILES}, then unraid.mover.run"),
@@ -339,7 +333,7 @@ fn safe_plan(share: &str, stranded: &LocationUsage, target: &Placement) -> Vec<S
             "unraid.share.detail share={share} (until {} shows files=0)",
             stranded.location
         ),
-        final_step,
+        same_update(args),
     ]
 }
 
@@ -353,7 +347,24 @@ struct Planned {
     plan: Vec<String>,
 }
 
-fn plan_in(host: &Host, args: &UnraidShareUpdateArgs) -> Result<Planned> {
+/// The update, re-run as given.
+fn same_update(args: &UnraidShareUpdateArgs) -> String {
+    let mut call = format!(
+        "unraid.share.update share={} primary={}",
+        args.share, args.primary
+    );
+    if args.secondary != NONE {
+        call += &format!(
+            " secondary={} moverAction={}",
+            args.secondary, args.mover_action
+        );
+    }
+    call
+}
+
+/// `mover_active` refuses any change: a placement flipped mid-move leaves the
+/// mover working against settings it did not start with.
+fn plan_in(host: &Host, args: &UnraidShareUpdateArgs, mover_active: bool) -> Result<Planned> {
     let (current, pools) = detail_in(host, &args.share)?;
     let target = Placement {
         primary: args.primary.clone(),
@@ -370,6 +381,19 @@ fn plan_in(host: &Host, args: &UnraidShareUpdateArgs) -> Result<Planned> {
         cache_pool2: pool2,
         floor_kib: None,
     };
+    if mover_active {
+        return Ok(Planned {
+            current,
+            target,
+            req,
+            op,
+            blocked: Some("the mover is running".into()),
+            plan: vec![
+                "unraid.mover.status (repeat until active=false)".into(),
+                same_update(args),
+            ],
+        });
+    }
     let allowed = target.locations();
     let stranded: Vec<&LocationUsage> = current
         .usage
@@ -383,7 +407,7 @@ fn plan_in(host: &Host, args: &UnraidShareUpdateArgs) -> Result<Planned> {
                 "{} files ({} bytes) of '{}' are on {}, which the target placement does not use",
                 one.files, one.bytes, args.share, one.location
             )),
-            safe_plan(&args.share, one, &target),
+            safe_plan(args, one, &target),
         ),
         many => bail!(
             "'{}' has files on {}; move them onto one location before changing placement",
@@ -418,7 +442,8 @@ async fn unraid_share_update(
     ctx: &ToolCtx,
 ) -> Result<ShareUpdateOutput> {
     require_admin("unraid.share.update", ctx.caller().as_ref())?;
-    let p = plan_in(&live(), &args)?;
+    let mover_active = crate::mover::status()?.active;
+    let p = plan_in(&live(), &args, mover_active)?;
     let executed = !args.dry_run && p.blocked.is_none();
     let applied = if executed {
         let runner =
@@ -577,7 +602,7 @@ cachePool2=\"\"
     fn array_only_with_files_on_the_pool_returns_the_safe_plan() {
         let f = fake();
         f.write("mnt/cache/tm/band", "1234");
-        let p = with_host(&f, |h| plan_in(h, &update(ARRAY, NONE, NONE))).unwrap();
+        let p = with_host(&f, |h| plan_in(h, &update(ARRAY, NONE, NONE), false)).unwrap();
         assert!(
             p.blocked
                 .unwrap()
@@ -599,7 +624,10 @@ cachePool2=\"\"
     fn staging_and_final_steps_apply_once_nothing_is_stranded() {
         let f = fake();
         f.write("mnt/cache/tm/band", "1234");
-        let p = with_host(&f, |h| plan_in(h, &update("cache", ARRAY, TO_SECONDARY))).unwrap();
+        let p = with_host(&f, |h| {
+            plan_in(h, &update("cache", ARRAY, TO_SECONDARY), false)
+        })
+        .unwrap();
         assert!(p.blocked.is_none());
         assert_eq!(
             p.req.cfg_updates(),
@@ -611,7 +639,7 @@ cachePool2=\"\"
         );
         std::fs::remove_file(f.path().join("mnt/cache/tm/band")).unwrap();
         f.write("mnt/disk1/tm/band", "1234");
-        let p = with_host(&f, |h| plan_in(h, &update(ARRAY, NONE, NONE))).unwrap();
+        let p = with_host(&f, |h| plan_in(h, &update(ARRAY, NONE, NONE), false)).unwrap();
         assert!(p.blocked.is_none() && p.plan.is_empty());
         assert_eq!(
             p.req.cfg_updates(),
@@ -627,7 +655,7 @@ cachePool2=\"\"
         let f = fake();
         f.write("shares.ini", &SHARES.replace("\"only\"", "\"no\""))
             .write("mnt/disk2/tm/f", "1");
-        let p = with_host(&f, |h| plan_in(h, &update("nvme", NONE, NONE))).unwrap();
+        let p = with_host(&f, |h| plan_in(h, &update("nvme", NONE, NONE), false)).unwrap();
         assert_eq!(
             p.plan[0],
             "unraid.share.update share=tm primary=nvme secondary=array moverAction=secondaryToPrimary"
@@ -639,8 +667,25 @@ cachePool2=\"\"
     fn files_on_several_dropped_locations_are_refused() {
         let f = fake();
         f.write("mnt/cache/tm/a", "1").write("mnt/nvme/tm/b", "1");
-        let e = with_host(&f, |h| plan_in(h, &update(ARRAY, NONE, NONE))).unwrap_err();
+        let e = with_host(&f, |h| plan_in(h, &update(ARRAY, NONE, NONE), false)).unwrap_err();
         assert!(e.to_string().contains("files on cache, nvme"), "{e}");
+    }
+
+    #[test]
+    fn a_running_mover_blocks_every_update() {
+        let f = fake();
+        let p = with_host(&f, |h| {
+            plan_in(h, &update("cache", ARRAY, TO_SECONDARY), true)
+        })
+        .unwrap();
+        assert_eq!(p.blocked.as_deref(), Some("the mover is running"));
+        assert_eq!(
+            p.plan,
+            [
+                "unraid.mover.status (repeat until active=false)",
+                "unraid.share.update share=tm primary=cache secondary=array moverAction=primaryToSecondary",
+            ]
+        );
     }
 
     #[test]

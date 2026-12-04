@@ -137,7 +137,8 @@ mod tests {
         let p = f.path();
         let (ini, pid, proc) = (p.join("var.ini"), p.join("mover.pid"), p.join("proc"));
         let active = || status_in(&ini, &pid, &proc).unwrap().active;
-        f.write("var.ini", "shareMoverActive=\"no\"\n").mkdir("proc");
+        f.write("var.ini", "shareMoverActive=\"no\"\n")
+            .mkdir("proc");
         assert!(!active());
         f.write("mover.pid", "123\n");
         assert!(!active(), "a stale pid file reads inactive");
