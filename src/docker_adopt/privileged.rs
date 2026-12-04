@@ -723,8 +723,10 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
             require_empty,
         } => {
             use crate::share_cache::{ShareCacheRequest, apply};
+            // A file landing between this walk and the write below is not
+            // caught; emhttp's lock covers only the mover check.
             let (s, disks) = (share.clone(), require_empty.clone());
-            crate::share_placement::off_reactor(move || {
+            crate::share_placement::off_reactor(share, move || {
                 crate::share_placement::require_empty(&s, &disks)
             })
             .await?;
@@ -735,12 +737,15 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
                 *floor_kib,
             )?
             .with_cache_pool2(cache_pool2.as_deref())?;
-            apply(&req, || {
-                if crate::mover::status()?.active {
-                    bail!("the mover is running; nothing was changed");
-                }
-                Ok(())
+            tokio::task::spawn_blocking(move || {
+                apply(&req, || {
+                    if crate::mover::status()?.active {
+                        bail!("the mover is running; nothing was changed");
+                    }
+                    Ok(())
+                })
             })
+            .await?
         }
         PrivilegedOp::StartMover => crate::mover::start(),
         PrivilegedOp::Rebuild { name } => {
