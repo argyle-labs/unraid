@@ -128,6 +128,8 @@ pub(crate) struct ShareCacheRequest {
     pub share: String,
     pub use_cache: Option<String>,
     pub cache_pool: Option<String>,
+    /// The secondary pool; `Some("")` makes the array the secondary.
+    pub cache_pool2: Option<String>,
     pub floor_kib: Option<u64>,
 }
 
@@ -157,17 +159,29 @@ impl ShareCacheRequest {
             share: share.to_string(),
             use_cache: use_cache.map(str::to_string),
             cache_pool: cache_pool.map(str::to_string),
+            cache_pool2: None,
             floor_kib,
         })
     }
 
-    fn cfg_updates(&self) -> Vec<(&'static str, String)> {
+    pub fn with_cache_pool2(mut self, pool2: Option<&str>) -> Result<Self> {
+        if let Some(p) = pool2.filter(|p| !p.is_empty()) {
+            validate_pool(p)?;
+        }
+        self.cache_pool2 = pool2.map(str::to_string);
+        Ok(self)
+    }
+
+    pub(crate) fn cfg_updates(&self) -> Vec<(&'static str, String)> {
         let mut v = Vec::new();
         if let Some(m) = &self.use_cache {
             v.push(("shareUseCache", m.clone()));
         }
         if let Some(p) = &self.cache_pool {
             v.push(("shareCachePool", p.clone()));
+        }
+        if let Some(p) = &self.cache_pool2 {
+            v.push(("shareCachePool2", p.clone()));
         }
         if let Some(f) = self.floor_kib {
             v.push(("shareFloor", f.to_string()));
@@ -446,6 +460,7 @@ pub(crate) fn op_for(args: &UnraidShareCacheSetArgs) -> Result<(ShareCacheReques
         share: args.share.clone(),
         use_cache: args.use_cache.clone(),
         cache_pool: args.cache_pool.clone(),
+        cache_pool2: None,
         floor_kib: args.floor_kib,
     };
     Ok((req, op))

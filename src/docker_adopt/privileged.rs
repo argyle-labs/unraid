@@ -88,8 +88,12 @@ pub enum PrivilegedOp {
         share: String,
         use_cache: Option<String>,
         cache_pool: Option<String>,
+        #[serde(default)]
+        cache_pool2: Option<String>,
         floor_kib: Option<u64>,
     },
+    /// Start Unraid's mover through emhttp.
+    StartMover,
     Rebuild {
         name: String,
     },
@@ -710,6 +714,7 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
             share,
             use_cache,
             cache_pool,
+            cache_pool2,
             floor_kib,
         } => {
             use crate::share_cache::{ShareCacheRequest, apply};
@@ -718,9 +723,11 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
                 use_cache.as_deref(),
                 cache_pool.as_deref(),
                 *floor_kib,
-            )?;
+            )?
+            .with_cache_pool2(cache_pool2.as_deref())?;
             apply(&req)
         }
+        PrivilegedOp::StartMover => crate::mover::start(),
         PrivilegedOp::Rebuild { name } => {
             validate_name("container name", name)?;
             if safefs::read_file(Path::new(&template::template_path(name)))?.is_none() {
@@ -980,7 +987,9 @@ pub fn policy(op: &PrivilegedOp) -> CallerPolicy {
         | PrivilegedOp::VolumeEmpty { .. }
         | PrivilegedOp::RetireStack { .. } => CallerPolicy::RootOrDockerGroup,
         PrivilegedOp::SetVmAutostart { .. } | PrivilegedOp::ReadVmXml { .. } => CallerPolicy::Root,
-        PrivilegedOp::SetSmbShare { .. } | PrivilegedOp::SetShareCache { .. } => CallerPolicy::Root,
+        PrivilegedOp::SetSmbShare { .. }
+        | PrivilegedOp::SetShareCache { .. }
+        | PrivilegedOp::StartMover => CallerPolicy::Root,
     }
 }
 

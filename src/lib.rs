@@ -42,6 +42,7 @@ pub mod host_settings;
 pub mod host_settings_write;
 pub mod labels;
 pub mod libvirt_stack;
+pub mod mover;
 pub mod nfs_fsid;
 pub mod nfs_hygiene;
 pub mod parity;
@@ -51,6 +52,7 @@ pub mod procfs;
 pub mod registration;
 pub mod schema_pull;
 pub mod share_cache;
+pub mod share_placement;
 pub mod smb_share_write;
 pub mod smb_shares;
 #[cfg(test)]
