@@ -79,6 +79,10 @@ impl Placement {
         pools: &[String],
     ) -> Result<(&'static str, Option<String>, Option<String>)> {
         let known_pool = |p: &str| -> Result<()> {
+            // Pools are found by their mounts, and every pool unmounts with the array.
+            if pools.is_empty() {
+                bail!("the array is not started: no pool is mounted");
+            }
             if !pools.iter().any(|x| x == p) {
                 bail!("unknown pool '{p}' (pools: {})", pools.join(", "));
             }
@@ -841,6 +845,14 @@ cachePool2=\"\"
                 .contains("unknown pool 'cache2' (pools: cache, nvme)"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_stopped_array_is_reported_rather_than_an_unknown_pool() {
+        let f = fake();
+        f.write("mounts", "");
+        let e = with_host(&f, |h| plan_in(h, &update("cache", NONE, NONE), false)).unwrap_err();
+        assert!(e.to_string().contains("array is not started"), "{e}");
     }
 
     #[test]
