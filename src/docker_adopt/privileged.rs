@@ -723,7 +723,11 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
             require_empty,
         } => {
             use crate::share_cache::{ShareCacheRequest, apply};
-            crate::share_placement::require_empty(share, require_empty)?;
+            let (s, disks) = (share.clone(), require_empty.clone());
+            crate::share_placement::off_reactor(move || {
+                crate::share_placement::require_empty(&s, &disks)
+            })
+            .await?;
             let req = ShareCacheRequest::new(
                 share,
                 use_cache.as_deref(),
@@ -731,7 +735,12 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
                 *floor_kib,
             )?
             .with_cache_pool2(cache_pool2.as_deref())?;
-            apply(&req)
+            apply(&req, || {
+                if crate::mover::status()?.active {
+                    bail!("the mover is running; nothing was changed");
+                }
+                Ok(())
+            })
         }
         PrivilegedOp::StartMover => crate::mover::start(),
         PrivilegedOp::Rebuild { name } => {
