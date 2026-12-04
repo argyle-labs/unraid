@@ -313,6 +313,9 @@ pub struct ShareDetail {
     pub cache_pool: String,
     pub cache_pool2: String,
     pub usage: Vec<LocationUsage>,
+    /// A location's walk hit its time limit: its `bytes` and `files` are a
+    /// lower bound.
+    pub truncated: bool,
 }
 
 /// Where emhttp's files live; one value per host, a temp tree in tests.
@@ -389,8 +392,9 @@ fn detail_with(host: &Host, share: &str, w: Walker) -> Result<ShareDetail> {
         .map(String::as_str)
         .chain([ARRAY])
         .map(|loc| usage_of(host.mnt, share, loc, &s.disks_of(loc), w))
-        .collect::<Result<_>>()?;
+        .collect::<Result<Vec<LocationUsage>>>()?;
     Ok(ShareDetail {
+        truncated: usage.iter().any(|u| u.truncated),
         share: share.into(),
         placement: s.placement,
         use_cache: s.use_cache,
@@ -971,6 +975,7 @@ cachePool2=\"\"
         };
         with_host(&f, |h| {
             let d = detail_with(h, "tm", w).unwrap();
+            assert!(d.truncated, "{d:?}");
             assert!(d.usage.iter().all(|u| u.truncated && u.files == 0), "{d:?}");
         });
     }
