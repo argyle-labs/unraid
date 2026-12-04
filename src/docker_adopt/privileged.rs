@@ -91,6 +91,10 @@ pub enum PrivilegedOp {
         #[serde(default)]
         cache_pool2: Option<String>,
         floor_kib: Option<u64>,
+        /// Disks and pools under `/mnt` that must hold none of the share's
+        /// files, re-checked as root right before the write.
+        #[serde(default)]
+        require_empty: Vec<String>,
     },
     /// Start Unraid's mover through emhttp.
     StartMover,
@@ -716,8 +720,10 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
             cache_pool,
             cache_pool2,
             floor_kib,
+            require_empty,
         } => {
             use crate::share_cache::{ShareCacheRequest, apply};
+            crate::share_placement::require_empty(share, require_empty)?;
             let req = ShareCacheRequest::new(
                 share,
                 use_cache.as_deref(),

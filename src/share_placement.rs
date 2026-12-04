@@ -13,8 +13,9 @@
 //! | pool    | array     | secondaryToPrimary | prefer   | pool      | ""         |
 //! | pool    | pool2     | either             | yes/prefer | pool    | pool2      |
 //!
-//! Writes reuse [`PrivilegedOp::SetShareCache`], the verified `cmdEditShare`
-//! path. A placement that would leave files on a location the share no longer
+//! Writes go through [`PrivilegedOp::SetShareCache`], the verified
+//! `cmdEditShare` path, which re-checks as root that the dropped disks and
+//! pools are still empty right before writing. A placement that would leave files on a location the share no longer
 //! uses is refused with a plan: point the mover at that location, run it, and
 //! apply the placement once the location is empty. Unraid itself would just
 //! stop seeing those files through `/mnt/user`.
@@ -348,6 +349,28 @@ fn detail_in(host: &Host, share: &str) -> Result<ShareDetail> {
     })
 }
 
+/// Refuse when any of `disks` under `/mnt` holds a file of `share`; the
+/// privileged write re-checks this right before applying a placement.
+pub(crate) fn require_empty(share: &str, disks: &[String]) -> Result<()> {
+    require_empty_in(Path::new(MNT), share, disks)
+}
+
+fn require_empty_in(mnt: &Path, share: &str, disks: &[String]) -> Result<()> {
+    validate_share_name(share)?;
+    let w = Walker::new(Walk::FirstFile);
+    for disk in disks {
+        if disk.is_empty() || disk.contains('/') || disk.starts_with('.') {
+            bail!("invalid disk name '{disk}'");
+        }
+        if tally(&mnt.join(disk).join(share), w)?.1 > 0 {
+            bail!(
+                "'{share}' has files on {disk}, which the new placement does not use; nothing was changed"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The share's files are walked on a blocking thread.
 async fn off_reactor<T: Send + 'static>(
     f: impl FnOnce() -> Result<T> + Send + 'static,
@@ -472,6 +495,14 @@ fn plan_in(host: &Host, args: &UnraidShareUpdateArgs, mover_active: bool) -> Res
         mover_action: args.mover_action.clone(),
     };
     let (use_cache, pool, pool2) = target.to_settings(&share.pools)?;
+    let allowed = target.locations();
+    let dropped: Vec<&str> = share
+        .pools
+        .iter()
+        .map(String::as_str)
+        .chain([ARRAY])
+        .filter(|loc| !allowed.contains(loc))
+        .collect();
     let req = ShareCacheRequest::new(&args.share, Some(use_cache), pool.as_deref(), None)?
         .with_cache_pool2(pool2.as_deref())?;
     let op = PrivilegedOp::SetShareCache {
@@ -480,6 +511,7 @@ fn plan_in(host: &Host, args: &UnraidShareUpdateArgs, mover_active: bool) -> Res
         cache_pool: pool,
         cache_pool2: pool2,
         floor_kib: None,
+        require_empty: dropped.iter().flat_map(|loc| share.disks_of(loc)).collect(),
     };
     if mover_active {
         return Ok(Planned {
@@ -494,13 +526,10 @@ fn plan_in(host: &Host, args: &UnraidShareUpdateArgs, mover_active: bool) -> Res
             ],
         });
     }
-    let allowed = target.locations();
     let w = Walker::new(Walk::FirstFile);
     let mut stranded = Vec::new();
-    for loc in share.pools.iter().map(String::as_str).chain([ARRAY]) {
-        if !allowed.contains(&loc)
-            && usage_of(host.mnt, &args.share, loc, &share.disks_of(loc), w)?.files > 0
-        {
+    for loc in dropped {
+        if usage_of(host.mnt, &args.share, loc, &share.disks_of(loc), w)?.files > 0 {
             stranded.push(loc);
         }
     }
@@ -758,6 +787,33 @@ cachePool2=\"\"
     }
 
     #[test]
+    fn a_pool_only_change_does_not_ask_the_array_to_stay_empty() {
+        let f = fake();
+        let p = with_host(&f, |h| {
+            plan_in(h, &update("nvme", ARRAY, TO_PRIMARY), false)
+        })
+        .unwrap();
+        let v = plugin_toolkit::serde_json::to_value(&p.op).unwrap();
+        assert_eq!(
+            v["payload"]["require_empty"],
+            plugin_toolkit::serde_json::json!(["cache"])
+        );
+    }
+
+    #[test]
+    fn the_root_recheck_refuses_a_file_that_arrived_after_planning() {
+        let f = fake();
+        let mnt = f.path().join("mnt");
+        let disks = ["cache".to_string(), "nvme".to_string()];
+        require_empty_in(&mnt, "tm", &disks).unwrap();
+        f.write("mnt/nvme/tm/late", "1");
+        let e = require_empty_in(&mnt, "tm", &disks).unwrap_err();
+        assert!(e.to_string().contains("'tm' has files on nvme"), "{e}");
+        let e = require_empty_in(&mnt, "tm", &["../x".to_string()]).unwrap_err();
+        assert!(e.to_string().contains("invalid disk name"), "{e}");
+    }
+
+    #[test]
     fn detail_refuses_an_unknown_share() {
         let f = fake();
         let e = with_host(&f, |h| detail_in(h, "media")).unwrap_err();
@@ -813,6 +869,10 @@ cachePool2=\"\"
         let v = plugin_toolkit::serde_json::to_value(&p.op).unwrap();
         assert_eq!(v["op"], "set_share_cache");
         assert_eq!(v["payload"]["use_cache"], "no");
+        assert_eq!(
+            v["payload"]["require_empty"],
+            plugin_toolkit::serde_json::json!(["cache", "nvme"])
+        );
     }
 
     #[test]
