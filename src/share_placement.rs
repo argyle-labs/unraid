@@ -1,0 +1,656 @@
+//! `unraid.share.detail` / `unraid.share.update` — a user share's storage
+//! placement as Unraid 7's Share settings page shows it: primary storage,
+//! secondary storage and mover action, with the bytes the share holds on each
+//! pool and on the array.
+//!
+//! emhttp stores placement as three cfg fields, mapped here both ways:
+//!
+//! | primary | secondary | mover action       | useCache | cachePool | cachePool2 |
+//! |---------|-----------|--------------------|----------|-----------|------------|
+//! | array   | none      | none               | no       | (kept)    | (kept)     |
+//! | pool    | none      | none               | only     | pool      | ""         |
+//! | pool    | array     | primaryToSecondary | yes      | pool      | ""         |
+//! | pool    | array     | secondaryToPrimary | prefer   | pool      | ""         |
+//! | pool    | pool2     | either             | yes/prefer | pool    | pool2      |
+//!
+//! Writes reuse [`PrivilegedOp::SetShareCache`], the verified `cmdEditShare`
+//! path. A placement that would leave files on a location the share no longer
+//! uses is refused with a plan: point the mover at that location, run it, and
+//! apply the placement once the location is empty. Unraid itself would just
+//! stop seeing those files through `/mnt/user`.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use plugin_toolkit::prelude::*;
+
+use crate::authz::require_admin;
+use crate::docker_adopt::privileged::{self, PrivilegedOp};
+use crate::share_cache::{self, SHARES_INI, ShareCacheRequest};
+use crate::smb_share_write::validate_share_name;
+
+/// emhttp's per-disk state: `type="Data"` for array disks, `"Cache"` for pools.
+const DISKS_INI: &str = "/var/local/emhttp/disks.ini";
+const MNT: &str = "/mnt";
+pub const ARRAY: &str = "array";
+pub const NONE: &str = "none";
+const TO_SECONDARY: &str = "primaryToSecondary";
+const TO_PRIMARY: &str = "secondaryToPrimary";
+
+#[orca_struct]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Placement {
+    /// `array` or a pool name.
+    pub primary: String,
+    /// `none`, `array` or a pool name.
+    pub secondary: String,
+    /// `none`, `primaryToSecondary` or `secondaryToPrimary`.
+    pub mover_action: String,
+}
+
+impl Placement {
+    pub fn from_settings(use_cache: &str, pool: &str, pool2: &str) -> Self {
+        let secondary = if pool2.is_empty() { ARRAY } else { pool2 };
+        let (primary, secondary, mover) = match use_cache {
+            "only" => (pool, NONE, NONE),
+            "yes" => (pool, secondary, TO_SECONDARY),
+            "prefer" => (pool, secondary, TO_PRIMARY),
+            _ => (ARRAY, NONE, NONE),
+        };
+        Self {
+            primary: primary.into(),
+            secondary: secondary.into(),
+            mover_action: mover.into(),
+        }
+    }
+
+    /// `(useCache, cachePool, cachePool2)`; `None` leaves a field as it is.
+    fn to_settings(
+        &self,
+        pools: &[String],
+    ) -> Result<(&'static str, Option<String>, Option<String>)> {
+        let known_pool = |p: &str| -> Result<()> {
+            if !pools.iter().any(|x| x == p) {
+                bail!("unknown pool '{p}' (pools: {})", pools.join(", "));
+            }
+            Ok(())
+        };
+        if self.primary == ARRAY {
+            if self.secondary != NONE || self.mover_action != NONE {
+                bail!("primary 'array' takes secondary 'none' and moverAction 'none'");
+            }
+            return Ok(("no", None, None));
+        }
+        known_pool(&self.primary)?;
+        let pool = Some(self.primary.clone());
+        if self.secondary == NONE {
+            if self.mover_action != NONE {
+                bail!("secondary 'none' takes moverAction 'none'");
+            }
+            return Ok(("only", pool, Some(String::new())));
+        }
+        let pool2 = if self.secondary == ARRAY {
+            String::new()
+        } else if self.secondary == self.primary {
+            bail!("secondary must differ from primary");
+        } else {
+            known_pool(&self.secondary)?;
+            self.secondary.clone()
+        };
+        let mode = match self.mover_action.as_str() {
+            TO_SECONDARY => "yes",
+            TO_PRIMARY => "prefer",
+            m => bail!("a secondary needs moverAction {TO_SECONDARY} or {TO_PRIMARY}, not '{m}'"),
+        };
+        Ok((mode, pool, Some(pool2)))
+    }
+
+    /// The locations the share may hold files on.
+    fn locations(&self) -> Vec<&str> {
+        [self.primary.as_str(), self.secondary.as_str()]
+            .into_iter()
+            .filter(|l| *l != NONE)
+            .collect()
+    }
+}
+
+#[orca_struct]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocationUsage {
+    /// A pool name, or `array` for all array disks together.
+    pub location: String,
+    pub bytes: u64,
+    pub files: u64,
+}
+
+/// Array disk names and pool names from `disks.ini`.
+fn read_disks(disks_ini: &Path) -> Result<(Vec<String>, Vec<String>)> {
+    let text = std::fs::read_to_string(disks_ini)
+        .map_err(|e| anyhow!("read {}: {e}", disks_ini.display()))?;
+    let (mut array, mut pools) = (Vec::new(), Vec::new());
+    for (name, kv) in share_cache::parse_ini(&text).into_iter().skip(1) {
+        match kv.get("type").map(String::as_str) {
+            Some("Data") => array.push(name),
+            Some("Cache") => pools.push(name),
+            _ => {}
+        }
+    }
+    Ok((array, pools))
+}
+
+/// Apparent bytes and regular-file count under `dir`, symlinks not followed.
+/// A missing `dir` holds nothing.
+fn tally(dir: &Path) -> Result<(u64, u64)> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => bail!("read {}: {e}", dir.display()),
+    };
+    let (mut bytes, mut files) = (0, 0);
+    for entry in entries {
+        let path = entry?.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| anyhow!("stat {}: {e}", path.display()))?;
+        if meta.is_dir() {
+            let (b, f) = tally(&path)?;
+            bytes += b;
+            files += f;
+        } else {
+            bytes += meta.len();
+            files += 1;
+        }
+    }
+    Ok((bytes, files))
+}
+
+fn usage_in(
+    mnt: &Path,
+    share: &str,
+    array: &[String],
+    pools: &[String],
+) -> Result<Vec<LocationUsage>> {
+    let mut out: Vec<LocationUsage> = pools
+        .iter()
+        .map(|p| {
+            let (bytes, files) = tally(&mnt.join(p).join(share))?;
+            Ok(LocationUsage {
+                location: p.clone(),
+                bytes,
+                files,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let mut on_array = LocationUsage {
+        location: ARRAY.into(),
+        bytes: 0,
+        files: 0,
+    };
+    for disk in array {
+        let (b, f) = tally(&mnt.join(disk).join(share))?;
+        on_array.bytes += b;
+        on_array.files += f;
+    }
+    out.push(on_array);
+    Ok(out)
+}
+
+#[orca_struct]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareDetail {
+    pub share: String,
+    pub placement: Placement,
+    pub use_cache: String,
+    pub cache_pool: String,
+    pub cache_pool2: String,
+    pub usage: Vec<LocationUsage>,
+}
+
+/// Where emhttp's files live; one value per host, a temp tree in tests.
+struct Host<'a> {
+    shares_ini: &'a Path,
+    disks_ini: &'a Path,
+    mnt: &'a Path,
+}
+
+fn live() -> Host<'static> {
+    Host {
+        shares_ini: Path::new(SHARES_INI),
+        disks_ini: Path::new(DISKS_INI),
+        mnt: Path::new(MNT),
+    }
+}
+
+fn detail_in(host: &Host, share: &str) -> Result<(ShareDetail, Vec<String>)> {
+    validate_share_name(share)?;
+    let text = std::fs::read_to_string(host.shares_ini)
+        .map_err(|e| anyhow!("read {}: {e}", host.shares_ini.display()))?;
+    let sections = share_cache::parse_ini(&text);
+    let kv: &BTreeMap<String, String> = sections
+        .iter()
+        .skip(1)
+        .find(|(s, _)| s == share)
+        .map(|(_, kv)| kv)
+        .ok_or_else(|| anyhow!("no share '{share}' in {}", host.shares_ini.display()))?;
+    let get = |k: &str| kv.get(k).cloned().unwrap_or_default();
+    let (use_cache, cache_pool, cache_pool2) =
+        (get("useCache"), get("cachePool"), get("cachePool2"));
+    let (array, pools) = read_disks(host.disks_ini)?;
+    let detail = ShareDetail {
+        share: share.into(),
+        placement: Placement::from_settings(&use_cache, &cache_pool, &cache_pool2),
+        usage: usage_in(host.mnt, share, &array, &pools)?,
+        use_cache,
+        cache_pool,
+        cache_pool2,
+    };
+    Ok((detail, pools))
+}
+
+#[orca_struct(args)]
+#[serde(rename_all = "camelCase")]
+pub struct UnraidShareDetailArgs {
+    /// User share name (`/mnt/user/<share>`).
+    pub share: String,
+}
+
+/// A share's primary and secondary storage, mover action, and the bytes it
+/// holds on each pool and on the array.
+#[orca_tool(domain = "unraid", verb = "share.detail")]
+async fn unraid_share_detail(args: UnraidShareDetailArgs, _ctx: &ToolCtx) -> Result<ShareDetail> {
+    Ok(detail_in(&live(), &args.share)?.0)
+}
+
+#[orca_struct(args)]
+#[serde(rename_all = "camelCase")]
+pub struct UnraidShareUpdateArgs {
+    /// User share name (`/mnt/user/<share>`).
+    #[arg(long)]
+    pub share: String,
+    /// `array` or a pool name.
+    #[arg(long)]
+    pub primary: String,
+    /// `none`, `array` or a pool name.
+    #[arg(long, default_value = NONE)]
+    #[serde(default = "none")]
+    pub secondary: String,
+    /// `none`, `primaryToSecondary` or `secondaryToPrimary`.
+    #[arg(long, default_value = NONE)]
+    #[serde(default = "none")]
+    pub mover_action: String,
+    /// Only report what would change.
+    #[arg(long, default_value_t = false)]
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+fn none() -> String {
+    NONE.into()
+}
+
+#[orca_struct]
+#[derive(Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareUpdateOutput {
+    pub current: ShareDetail,
+    pub target: Placement,
+    /// The cfg fields set (or that would be).
+    pub changes: Vec<String>,
+    /// Why the placement was not applied: files would be left behind.
+    pub blocked: Option<String>,
+    /// The calls that apply the placement safely, when blocked.
+    pub plan: Vec<String>,
+    pub applied: String,
+    pub executed: bool,
+}
+
+/// The steps that empty `stranded` into the target before applying it.
+fn safe_plan(share: &str, stranded: &LocationUsage, target: &Placement) -> Vec<String> {
+    let staging = if stranded.location == ARRAY {
+        format!(
+            "primary={} secondary={ARRAY} moverAction={TO_PRIMARY}",
+            target.primary
+        )
+    } else {
+        format!(
+            "primary={} secondary={} moverAction={TO_SECONDARY}",
+            stranded.location, target.primary
+        )
+    };
+    let mut final_step = format!(
+        "unraid.share.update share={share} primary={}",
+        target.primary
+    );
+    if target.secondary != NONE {
+        final_step += &format!(
+            " secondary={} moverAction={}",
+            target.secondary, target.mover_action
+        );
+    }
+    vec![
+        format!("unraid.share.update share={share} {staging}"),
+        "unraid.mover.run".into(),
+        "unraid.mover.status (repeat until active=false)".into(),
+        format!(
+            "unraid.share.detail share={share} (until {} shows files=0)",
+            stranded.location
+        ),
+        final_step,
+    ]
+}
+
+#[derive(Debug)]
+struct Planned {
+    current: ShareDetail,
+    target: Placement,
+    req: ShareCacheRequest,
+    op: PrivilegedOp,
+    blocked: Option<String>,
+    plan: Vec<String>,
+}
+
+fn plan_in(host: &Host, args: &UnraidShareUpdateArgs) -> Result<Planned> {
+    let (current, pools) = detail_in(host, &args.share)?;
+    let target = Placement {
+        primary: args.primary.clone(),
+        secondary: args.secondary.clone(),
+        mover_action: args.mover_action.clone(),
+    };
+    let (use_cache, pool, pool2) = target.to_settings(&pools)?;
+    let req = ShareCacheRequest::new(&args.share, Some(use_cache), pool.as_deref(), None)?
+        .with_cache_pool2(pool2.as_deref())?;
+    let op = PrivilegedOp::SetShareCache {
+        share: args.share.clone(),
+        use_cache: Some(use_cache.into()),
+        cache_pool: pool,
+        cache_pool2: pool2,
+        floor_kib: None,
+    };
+    let allowed = target.locations();
+    let stranded: Vec<&LocationUsage> = current
+        .usage
+        .iter()
+        .filter(|u| u.files > 0 && !allowed.contains(&u.location.as_str()))
+        .collect();
+    let (blocked, plan) = match stranded.as_slice() {
+        [] => (None, Vec::new()),
+        [one] => (
+            Some(format!(
+                "{} files ({} bytes) of '{}' are on {}, which the target placement does not use",
+                one.files, one.bytes, args.share, one.location
+            )),
+            safe_plan(&args.share, one, &target),
+        ),
+        many => bail!(
+            "'{}' has files on {}; move them onto one location before changing placement",
+            args.share,
+            many.iter()
+                .map(|u| u.location.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    Ok(Planned {
+        current,
+        target,
+        req,
+        op,
+        blocked,
+        plan,
+    })
+}
+
+/// Set a share's primary storage, secondary storage and mover action, live
+/// through emhttp. Refused with a plan when files would be left behind.
+#[orca_tool(
+    domain = "unraid",
+    verb = "share.update",
+    role = "admin",
+    execute_gated = false,
+    reaches = ["privileged.apply"]
+)]
+async fn unraid_share_update(
+    args: UnraidShareUpdateArgs,
+    ctx: &ToolCtx,
+) -> Result<ShareUpdateOutput> {
+    require_admin("unraid.share.update", ctx.caller().as_ref())?;
+    let p = plan_in(&live(), &args)?;
+    let executed = !args.dry_run && p.blocked.is_none();
+    let applied = if executed {
+        let runner =
+            privileged::runner().ok_or_else(|| anyhow!(privileged::missing_runner_blocker()))?;
+        runner.run(&p.op).await?
+    } else {
+        String::new()
+    };
+    Ok(ShareUpdateOutput {
+        changes: p
+            .req
+            .cfg_updates()
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect(),
+        current: p.current,
+        target: p.target,
+        blocked: p.blocked,
+        plan: p.plan,
+        applied,
+        executed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::FakeRoot;
+
+    const DISKS: &str = "\
+[\"parity\"]
+type=\"Parity\"
+[\"disk1\"]
+type=\"Data\"
+[\"disk2\"]
+type=\"Data\"
+[\"cache\"]
+type=\"Cache\"
+[\"nvme\"]
+type=\"Cache\"
+[\"flash\"]
+type=\"Flash\"
+";
+
+    const SHARES: &str = "\
+[\"tm\"]
+name=\"tm\"
+useCache=\"only\"
+cachePool=\"cache\"
+cachePool2=\"\"
+";
+
+    fn fake() -> FakeRoot {
+        let f = FakeRoot::new("placement");
+        f.write("shares.ini", SHARES)
+            .write("disks.ini", DISKS)
+            .mkdir("mnt");
+        f
+    }
+
+    fn with_host<T>(f: &FakeRoot, go: impl FnOnce(&Host) -> T) -> T {
+        let p = f.path();
+        let (s, d, m) = (p.join("shares.ini"), p.join("disks.ini"), p.join("mnt"));
+        go(&Host {
+            shares_ini: &s,
+            disks_ini: &d,
+            mnt: &m,
+        })
+    }
+
+    fn update(primary: &str, secondary: &str, mover: &str) -> UnraidShareUpdateArgs {
+        UnraidShareUpdateArgs {
+            share: "tm".into(),
+            primary: primary.into(),
+            secondary: secondary.into(),
+            mover_action: mover.into(),
+            dry_run: true,
+        }
+    }
+
+    fn placement(p: &str, s: &str, m: &str) -> Placement {
+        Placement {
+            primary: p.into(),
+            secondary: s.into(),
+            mover_action: m.into(),
+        }
+    }
+
+    #[test]
+    fn settings_map_to_placement_and_back() {
+        let pools = vec!["cache".to_string(), "nvme".to_string()];
+        let cases = [
+            ("no", "", "", placement(ARRAY, NONE, NONE)),
+            ("only", "cache", "", placement("cache", NONE, NONE)),
+            ("yes", "cache", "", placement("cache", ARRAY, TO_SECONDARY)),
+            ("prefer", "cache", "", placement("cache", ARRAY, TO_PRIMARY)),
+            (
+                "yes",
+                "cache",
+                "nvme",
+                placement("cache", "nvme", TO_SECONDARY),
+            ),
+        ];
+        for (mode, pool, pool2, want) in cases {
+            assert_eq!(Placement::from_settings(mode, pool, pool2), want, "{mode}");
+            let (m, p, p2) = want.to_settings(&pools).unwrap();
+            assert_eq!(m, mode);
+            if mode != "no" {
+                assert_eq!(p.as_deref(), Some(pool));
+                assert_eq!(p2.as_deref(), Some(pool2));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_placements_are_refused() {
+        let pools = vec!["cache".to_string()];
+        let e = |p: Placement| p.to_settings(&pools).unwrap_err().to_string();
+        assert!(e(placement(ARRAY, "cache", NONE)).contains("primary 'array'"));
+        assert!(e(placement("ssd", NONE, NONE)).contains("unknown pool 'ssd'"));
+        assert!(e(placement("cache", NONE, TO_SECONDARY)).contains("secondary 'none'"));
+        assert!(e(placement("cache", ARRAY, NONE)).contains("needs moverAction"));
+        assert!(e(placement("cache", "cache", TO_SECONDARY)).contains("differ"));
+    }
+
+    #[test]
+    fn detail_counts_bytes_per_pool_and_across_the_array() {
+        let f = fake();
+        f.write("mnt/cache/tm/a/b.band", "12345")
+            .write("mnt/cache/tm/c", "1")
+            .write("mnt/disk1/tm/x", "123")
+            .write("mnt/disk2/tm/y/z", "12")
+            .write("mnt/disk1/other/q", "999");
+        let (d, pools) = with_host(&f, |h| detail_in(h, "tm")).unwrap();
+        assert_eq!(pools, ["cache", "nvme"]);
+        assert_eq!(d.placement, placement("cache", NONE, NONE));
+        let u = |loc: &str, bytes, files| LocationUsage {
+            location: loc.into(),
+            bytes,
+            files,
+        };
+        assert_eq!(
+            d.usage,
+            vec![u("cache", 6, 2), u("nvme", 0, 0), u(ARRAY, 5, 2)]
+        );
+    }
+
+    #[test]
+    fn detail_refuses_an_unknown_share() {
+        let f = fake();
+        let e = with_host(&f, |h| detail_in(h, "media")).unwrap_err();
+        assert!(e.to_string().contains("no share 'media'"), "{e}");
+    }
+
+    #[test]
+    fn array_only_with_files_on_the_pool_returns_the_safe_plan() {
+        let f = fake();
+        f.write("mnt/cache/tm/band", "1234");
+        let p = with_host(&f, |h| plan_in(h, &update(ARRAY, NONE, NONE))).unwrap();
+        assert!(
+            p.blocked
+                .unwrap()
+                .contains("1 files (4 bytes) of 'tm' are on cache")
+        );
+        assert_eq!(
+            p.plan,
+            [
+                "unraid.share.update share=tm primary=cache secondary=array moverAction=primaryToSecondary",
+                "unraid.mover.run",
+                "unraid.mover.status (repeat until active=false)",
+                "unraid.share.detail share=tm (until cache shows files=0)",
+                "unraid.share.update share=tm primary=array",
+            ]
+        );
+    }
+
+    #[test]
+    fn staging_and_final_steps_apply_once_nothing_is_stranded() {
+        let f = fake();
+        f.write("mnt/cache/tm/band", "1234");
+        let p = with_host(&f, |h| plan_in(h, &update("cache", ARRAY, TO_SECONDARY))).unwrap();
+        assert!(p.blocked.is_none());
+        assert_eq!(
+            p.req.cfg_updates(),
+            vec![
+                ("shareUseCache", "yes".to_string()),
+                ("shareCachePool", "cache".to_string()),
+                ("shareCachePool2", String::new()),
+            ]
+        );
+        std::fs::remove_file(f.path().join("mnt/cache/tm/band")).unwrap();
+        f.write("mnt/disk1/tm/band", "1234");
+        let p = with_host(&f, |h| plan_in(h, &update(ARRAY, NONE, NONE))).unwrap();
+        assert!(p.blocked.is_none() && p.plan.is_empty());
+        assert_eq!(
+            p.req.cfg_updates(),
+            vec![("shareUseCache", "no".to_string())]
+        );
+        let v = plugin_toolkit::serde_json::to_value(&p.op).unwrap();
+        assert_eq!(v["op"], "set_share_cache");
+        assert_eq!(v["payload"]["use_cache"], "no");
+    }
+
+    #[test]
+    fn moving_off_the_array_stages_through_the_target_pool() {
+        let f = fake();
+        f.write("shares.ini", &SHARES.replace("\"only\"", "\"no\""))
+            .write("mnt/disk2/tm/f", "1");
+        let p = with_host(&f, |h| plan_in(h, &update("nvme", NONE, NONE))).unwrap();
+        assert_eq!(
+            p.plan[0],
+            "unraid.share.update share=tm primary=nvme secondary=array moverAction=secondaryToPrimary"
+        );
+        assert_eq!(p.plan[4], "unraid.share.update share=tm primary=nvme");
+    }
+
+    #[test]
+    fn files_on_several_dropped_locations_are_refused() {
+        let f = fake();
+        f.write("mnt/cache/tm/a", "1").write("mnt/nvme/tm/b", "1");
+        let e = with_host(&f, |h| plan_in(h, &update(ARRAY, NONE, NONE))).unwrap_err();
+        assert!(e.to_string().contains("files on cache, nvme"), "{e}");
+    }
+
+    #[test]
+    fn update_requires_admin_even_for_a_dry_run() {
+        for role in [Some("user"), None] {
+            let ctx = crate::authz::test_ctx(role);
+            let e = plugin_toolkit::reactor::block_on(unraid_share_update(
+                update(ARRAY, NONE, NONE),
+                &ctx,
+            ))
+            .unwrap_err();
+            assert!(e.to_string().contains("unraid.share.update: "), "{e}");
+        }
+    }
+}
