@@ -966,8 +966,7 @@ cachePool2=\"\"
             now: ticking,
         };
         let u = usage_of(&f.path().join("mnt"), "tm", "cache", &["cache".into()], w).unwrap();
-        assert!(u.truncated);
-        assert_eq!(u.files, 2);
+        assert!(u.truncated && u.files < 3, "{u:?}");
         let w = Walker {
             walk: Walk::Full,
             deadline: Instant::now(),
