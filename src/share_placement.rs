@@ -503,7 +503,8 @@ pub struct UnraidShareUpdateArgs {
     /// User share name (`/mnt/user/<share>`).
     #[arg(long)]
     pub share: String,
-    /// `array` or a pool name; the current primary when omitted.
+    /// `array` or a pool name; the current primary when omitted. Giving
+    /// `primary` without `secondary`/`moverAction` sets them to none.
     #[arg(long)]
     #[serde(default)]
     pub primary: Option<String>,
