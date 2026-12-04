@@ -276,8 +276,10 @@ pub(crate) fn apply_in(
     var_ini: &Path,
     socket: &Path,
     req: &ShareCacheRequest,
+    precheck: impl FnOnce() -> Result<()>,
 ) -> Result<String> {
     let _guard = emhttp_write_lock();
+    precheck()?;
     let read =
         |p: &Path| std::fs::read_to_string(p).map_err(|e| anyhow!("read {}: {e}", p.display()));
     let sections = parse_ini(&read(ini)?);
@@ -357,13 +359,19 @@ fn check_read_back(
     Ok(())
 }
 
-pub(crate) fn apply(req: &ShareCacheRequest) -> Result<String> {
+/// `precheck` runs under the emhttp write lock, so nothing that also takes
+/// it (such as starting the mover) can slip in between check and write.
+pub(crate) fn apply(
+    req: &ShareCacheRequest,
+    precheck: impl FnOnce() -> Result<()>,
+) -> Result<String> {
     apply_in(
         Path::new(SHARES_INI),
         Path::new(SHARES_CFG_DIR),
         Path::new(VAR_INI),
         Path::new(EMHTTPD_SOCKET),
         req,
+        precheck,
     )
 }
 
@@ -545,7 +553,26 @@ shareCaseSensitive=\"auto\"
             &p.join("var.ini"),
             &p.join("emhttpd.sock"),
             req,
+            || Ok(()),
         )
+    }
+
+    #[test]
+    fn a_failed_precheck_writes_nothing() {
+        let f = setup();
+        let req = ShareCacheRequest::new("pbs", Some("yes"), None, None).unwrap();
+        let p = f.path();
+        let e = apply_in(
+            &p.join("shares.ini"),
+            p,
+            &p.join("var.ini"),
+            &p.join("emhttpd.sock"),
+            &req,
+            || bail!("the mover is running"),
+        )
+        .unwrap_err();
+        assert_eq!(e.to_string(), "the mover is running");
+        assert_eq!(fs::read_to_string(p.join("pbs.cfg")).unwrap(), CFG);
     }
 
     #[test]
@@ -668,6 +695,7 @@ shareCaseSensitive=\"auto\"
                 &p.join("var.ini"),
                 &p.join("none.sock"),
                 &req,
+                || Ok(()),
             )
             .unwrap_err()
             .to_string()

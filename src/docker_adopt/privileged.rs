@@ -735,7 +735,12 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
                 *floor_kib,
             )?
             .with_cache_pool2(cache_pool2.as_deref())?;
-            apply(&req)
+            apply(&req, || {
+                if crate::mover::status()?.active {
+                    bail!("the mover is running; nothing was changed");
+                }
+                Ok(())
+            })
         }
         PrivilegedOp::StartMover => crate::mover::start(),
         PrivilegedOp::Rebuild { name } => {
