@@ -460,25 +460,29 @@ pub struct UnraidShareUpdateArgs {
     /// User share name (`/mnt/user/<share>`).
     #[arg(long)]
     pub share: String,
-    /// `array` or a pool name.
+    /// `array` or a pool name; the current primary when omitted.
     #[arg(long)]
-    pub primary: String,
-    /// `none`, `array` or a pool name.
-    #[arg(long, default_value = NONE)]
-    #[serde(default = "none")]
-    pub secondary: String,
-    /// `none`, `primaryToSecondary` or `secondaryToPrimary`.
-    #[arg(long, default_value = NONE)]
-    #[serde(default = "none")]
-    pub mover_action: String,
+    #[serde(default)]
+    pub primary: Option<String>,
+    /// `none`, `array` or a pool name. When omitted: `none` if `primary` is
+    /// given, else the current secondary.
+    #[arg(long)]
+    #[serde(default)]
+    pub secondary: Option<String>,
+    /// `none`, `primaryToSecondary` or `secondaryToPrimary`. When omitted:
+    /// `none` if `primary` is given, else the current mover action.
+    #[arg(long)]
+    #[serde(default)]
+    pub mover_action: Option<String>,
+    /// Minimum free space, in KiB, a disk must keep for new files to land on
+    /// it; left as it is when omitted.
+    #[arg(long)]
+    #[serde(default)]
+    pub floor_kib: Option<u64>,
     /// Only report what would change.
     #[arg(long, default_value_t = false)]
     #[serde(default)]
     pub dry_run: bool,
-}
-
-fn none() -> String {
-    NONE.into()
 }
 
 #[orca_struct]
@@ -532,17 +536,44 @@ struct Planned {
 
 /// The update, re-run as given.
 fn same_update(args: &UnraidShareUpdateArgs) -> String {
-    let mut call = format!(
-        "unraid.share.update share={} primary={}",
-        args.share, args.primary
-    );
-    if args.secondary != NONE {
-        call += &format!(
-            " secondary={} moverAction={}",
-            args.secondary, args.mover_action
-        );
+    let mut call = format!("unraid.share.update share={}", args.share);
+    // With a primary given, an omitted secondary or mover action means `none`.
+    let implied_none = |v: &str| args.primary.is_some() && v == NONE;
+    let fields = [
+        ("primary", args.primary.as_deref()),
+        ("secondary", args.secondary.as_deref()),
+        ("moverAction", args.mover_action.as_deref()),
+    ];
+    for (key, value) in fields {
+        if let Some(v) = value.filter(|v| !implied_none(v)) {
+            call += &format!(" {key}={v}");
+        }
+    }
+    if let Some(f) = args.floor_kib {
+        call += &format!(" floorKib={f}");
     }
     call
+}
+
+impl UnraidShareUpdateArgs {
+    fn changes_placement(&self) -> bool {
+        self.primary.is_some() || self.secondary.is_some() || self.mover_action.is_some()
+    }
+
+    fn target(&self, current: &Placement) -> Placement {
+        let or_current = |arg: &Option<String>, cur: &str| {
+            arg.clone()
+                .unwrap_or_else(|| if self.primary.is_some() { NONE } else { cur }.into())
+        };
+        Placement {
+            primary: self
+                .primary
+                .clone()
+                .unwrap_or_else(|| current.primary.clone()),
+            secondary: or_current(&self.secondary, &current.secondary),
+            mover_action: or_current(&self.mover_action, &current.mover_action),
+        }
+    }
 }
 
 /// `mover_active` refuses any change: a placement flipped mid-move leaves the
@@ -550,28 +581,29 @@ fn same_update(args: &UnraidShareUpdateArgs) -> String {
 fn plan_in(host: &Host, args: &UnraidShareUpdateArgs, mover_active: bool) -> Result<Planned> {
     let share = share_in(host, &args.share)?;
     let current = share.placement.clone();
-    let target = Placement {
-        primary: args.primary.clone(),
-        secondary: args.secondary.clone(),
-        mover_action: args.mover_action.clone(),
+    let target = args.target(&current);
+    let (use_cache, pool, pool2, dropped) = if args.changes_placement() {
+        let (use_cache, pool, pool2) = target.to_settings(&share.pools)?;
+        let allowed = target.locations();
+        let dropped: Vec<&str> = share
+            .pools
+            .iter()
+            .map(String::as_str)
+            .chain([ARRAY])
+            .filter(|loc| !allowed.contains(loc))
+            .collect();
+        (Some(use_cache), pool, pool2, dropped)
+    } else {
+        (None, None, None, Vec::new())
     };
-    let (use_cache, pool, pool2) = target.to_settings(&share.pools)?;
-    let allowed = target.locations();
-    let dropped: Vec<&str> = share
-        .pools
-        .iter()
-        .map(String::as_str)
-        .chain([ARRAY])
-        .filter(|loc| !allowed.contains(loc))
-        .collect();
-    let req = ShareCacheRequest::new(&args.share, Some(use_cache), pool.as_deref(), None)?
+    let req = ShareCacheRequest::new(&args.share, use_cache, pool.as_deref(), args.floor_kib)?
         .with_cache_pool2(pool2.as_deref())?;
     let op = PrivilegedOp::SetShareCache {
         share: args.share.clone(),
-        use_cache: Some(use_cache.into()),
+        use_cache: use_cache.map(str::to_string),
         cache_pool: pool,
         cache_pool2: pool2,
-        floor_kib: None,
+        floor_kib: args.floor_kib,
         require_empty: dropped.iter().flat_map(|loc| share.disks_of(loc)).collect(),
     };
     if mover_active {
@@ -725,9 +757,10 @@ cachePool2=\"\"
     fn update(primary: &str, secondary: &str, mover: &str) -> UnraidShareUpdateArgs {
         UnraidShareUpdateArgs {
             share: "tm".into(),
-            primary: primary.into(),
-            secondary: secondary.into(),
-            mover_action: mover.into(),
+            primary: Some(primary.into()),
+            secondary: Some(secondary.into()),
+            mover_action: Some(mover.into()),
+            floor_kib: None,
             dry_run: true,
         }
     }
@@ -1040,6 +1073,66 @@ cachePool2=\"\"
             .await
             .unwrap_err();
         assert!(e.to_string().contains("did not finish within"), "{e}");
+    }
+
+    #[test]
+    fn the_floor_is_set_on_its_own_without_touching_placement() {
+        let f = fake();
+        f.write("mnt/disk1/tm/stray", "1");
+        let args = UnraidShareUpdateArgs {
+            share: "tm".into(),
+            primary: None,
+            secondary: None,
+            mover_action: None,
+            floor_kib: Some(1024),
+            dry_run: true,
+        };
+        let p = with_host(&f, |h| plan_in(h, &args, false)).unwrap();
+        assert!(p.blocked.is_none());
+        assert_eq!(p.target, p.current);
+        assert_eq!(
+            p.req.cfg_updates(),
+            vec![("shareFloor", "1024".to_string())]
+        );
+        let v = plugin_toolkit::serde_json::to_value(&p.op).unwrap();
+        assert_eq!(v["payload"]["floor_kib"], 1024);
+        assert_eq!(
+            v["payload"]["use_cache"],
+            plugin_toolkit::serde_json::Value::Null
+        );
+        assert_eq!(
+            v["payload"]["require_empty"],
+            plugin_toolkit::serde_json::json!([])
+        );
+        assert_eq!(
+            same_update(&args),
+            "unraid.share.update share=tm floorKib=1024"
+        );
+    }
+
+    #[test]
+    fn omitted_placement_fields_keep_the_current_ones() {
+        let f = fake();
+        f.write("shares.ini", &SHARES.replace("\"only\"", "\"yes\""));
+        let args = UnraidShareUpdateArgs {
+            share: "tm".into(),
+            primary: None,
+            secondary: None,
+            mover_action: Some(TO_PRIMARY.into()),
+            floor_kib: Some(0),
+            dry_run: true,
+        };
+        let p = with_host(&f, |h| plan_in(h, &args, false)).unwrap();
+        assert_eq!(p.target, placement("cache", ARRAY, TO_PRIMARY));
+        assert_eq!(
+            p.req.cfg_updates(),
+            vec![
+                ("shareUseCache", "prefer".to_string()),
+                ("shareCachePool", "cache".to_string()),
+                ("shareCachePool2", String::new()),
+                ("shareFloor", "0".to_string()),
+            ]
+        );
     }
 
     #[test]
