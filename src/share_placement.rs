@@ -32,6 +32,7 @@ use crate::smb_share_write::validate_share_name;
 /// emhttp's per-disk state: `type="Data"` for array disks, `"Cache"` for pools.
 const DISKS_INI: &str = "/var/local/emhttp/disks.ini";
 const MNT: &str = "/mnt";
+const MOUNTS: &str = "/proc/mounts";
 pub const ARRAY: &str = "array";
 pub const NONE: &str = "none";
 const TO_SECONDARY: &str = "primaryToSecondary";
@@ -126,15 +127,25 @@ pub struct LocationUsage {
     pub files: u64,
 }
 
-/// Array disk names and pool names from `disks.ini`.
-fn read_disks(disks_ini: &Path) -> Result<(Vec<String>, Vec<String>)> {
-    let text = std::fs::read_to_string(disks_ini)
-        .map_err(|e| anyhow!("read {}: {e}", disks_ini.display()))?;
+/// Array disk names and pool names. `disks.ini` lists every device of a
+/// multi-device pool as `type="Cache"` (`cache`, `cache2`, ...), so a pool is a
+/// `Cache` entry that is also mounted at `<mnt>/<name>`.
+fn read_disks(host: &Host) -> Result<(Vec<String>, Vec<String>)> {
+    let read =
+        |p: &Path| std::fs::read_to_string(p).map_err(|e| anyhow!("read {}: {e}", p.display()));
+    let mounts = crate::procfs::parse_mounts(&read(host.mounts)?);
+    let mounted = |name: &str| {
+        let at = host.mnt.join(name);
+        mounts.iter().any(|m| Path::new(&m.target) == at)
+    };
     let (mut array, mut pools) = (Vec::new(), Vec::new());
-    for (name, kv) in share_cache::parse_ini(&text).into_iter().skip(1) {
+    for (name, kv) in share_cache::parse_ini(&read(host.disks_ini)?)
+        .into_iter()
+        .skip(1)
+    {
         match kv.get("type").map(String::as_str) {
             Some("Data") => array.push(name),
-            Some("Cache") => pools.push(name),
+            Some("Cache") if mounted(&name) => pools.push(name),
             _ => {}
         }
     }
@@ -213,6 +224,7 @@ pub struct ShareDetail {
 struct Host<'a> {
     shares_ini: &'a Path,
     disks_ini: &'a Path,
+    mounts: &'a Path,
     mnt: &'a Path,
 }
 
@@ -220,6 +232,7 @@ fn live() -> Host<'static> {
     Host {
         shares_ini: Path::new(SHARES_INI),
         disks_ini: Path::new(DISKS_INI),
+        mounts: Path::new(MOUNTS),
         mnt: Path::new(MNT),
     }
 }
@@ -238,7 +251,7 @@ fn detail_in(host: &Host, share: &str) -> Result<(ShareDetail, Vec<String>)> {
     let get = |k: &str| kv.get(k).cloned().unwrap_or_default();
     let (use_cache, cache_pool, cache_pool2) =
         (get("useCache"), get("cachePool"), get("cachePool2"));
-    let (array, pools) = read_disks(host.disks_ini)?;
+    let (array, pools) = read_disks(host)?;
     let detail = ShareDetail {
         share: share.into(),
         placement: Placement::from_settings(&use_cache, &cache_pool, &cache_pool2),
@@ -482,6 +495,8 @@ type=\"Data\"
 type=\"Data\"
 [\"cache\"]
 type=\"Cache\"
+[\"cache2\"]
+type=\"Cache\"
 [\"nvme\"]
 type=\"Cache\"
 [\"flash\"]
@@ -498,18 +513,33 @@ cachePool2=\"\"
 
     fn fake() -> FakeRoot {
         let f = FakeRoot::new("placement");
+        let mnt = f.path().join("mnt");
+        let m = mnt.display();
         f.write("shares.ini", SHARES)
             .write("disks.ini", DISKS)
+            .write(
+                "mounts",
+                &format!(
+                    "/dev/md1p1 {m}/disk1 xfs rw 0 0\n/dev/md2p1 {m}/disk2 xfs rw 0 0\n\
+                     /dev/sdb1 {m}/cache btrfs rw 0 0\n/dev/nvme0n1p1 {m}/nvme xfs rw 0 0\n"
+                ),
+            )
             .mkdir("mnt");
         f
     }
 
     fn with_host<T>(f: &FakeRoot, go: impl FnOnce(&Host) -> T) -> T {
         let p = f.path();
-        let (s, d, m) = (p.join("shares.ini"), p.join("disks.ini"), p.join("mnt"));
+        let (s, d, mo, m) = (
+            p.join("shares.ini"),
+            p.join("disks.ini"),
+            p.join("mounts"),
+            p.join("mnt"),
+        );
         go(&Host {
             shares_ini: &s,
             disks_ini: &d,
+            mounts: &mo,
             mnt: &m,
         })
     }
@@ -578,7 +608,11 @@ cachePool2=\"\"
             .write("mnt/disk2/tm/y/z", "12")
             .write("mnt/disk1/other/q", "999");
         let (d, pools) = with_host(&f, |h| detail_in(h, "tm")).unwrap();
-        assert_eq!(pools, ["cache", "nvme"]);
+        assert_eq!(
+            pools,
+            ["cache", "nvme"],
+            "cache2 is a member of the cache pool"
+        );
         assert_eq!(d.placement, placement("cache", NONE, NONE));
         let u = |loc: &str, bytes, files| LocationUsage {
             location: loc.into(),
@@ -588,6 +622,17 @@ cachePool2=\"\"
         assert_eq!(
             d.usage,
             vec![u("cache", 6, 2), u("nvme", 0, 0), u(ARRAY, 5, 2)]
+        );
+    }
+
+    #[test]
+    fn a_multi_device_pool_member_slot_is_not_a_pool() {
+        let f = fake();
+        let e = with_host(&f, |h| plan_in(h, &update("cache2", NONE, NONE), false)).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("unknown pool 'cache2' (pools: cache, nvme)"),
+            "{e}"
         );
     }
 
