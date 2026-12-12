@@ -5,6 +5,7 @@ use plugin_toolkit::contract::unit::{
     ListArgs, UnitDescriptor, UnitId, UnitProvider, UpdateArgs, Verb, VerbArgs, VerbDecl,
     VerbOutcome,
 };
+use plugin_toolkit::prelude::orca_struct;
 use plugin_toolkit::schemars::{JsonSchema, schema_for};
 use plugin_toolkit::secrets;
 use plugin_toolkit::serde::{Deserialize, Serialize};
@@ -803,15 +804,21 @@ pub(crate) async fn delete_with(
     Ok(plan(id, text))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(crate = "plugin_toolkit::serde", rename_all = "camelCase")]
-#[schemars(crate = "plugin_toolkit::schemars")]
+#[orca_struct]
+#[derive(Debug, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct ContainerDeleteOutput {
+    #[orca(description = "The container's Unraid id.")]
     pub id: String,
+    #[orca(description = "The container's name.")]
     pub name: String,
+    #[orca(description = "The container's state before this call.")]
     pub state: String,
+    #[orca(description = "The container is running, so it is stopped before removal.")]
     pub stop_first: bool,
+    #[orca(description = "The steps the removal takes, including any guards `force` overrides.")]
     pub plan: String,
+    #[orca(description = "The container was removed by this call; false for a dry run.")]
     pub executed: bool,
 }
 
