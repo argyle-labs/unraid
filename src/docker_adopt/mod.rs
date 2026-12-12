@@ -1373,7 +1373,9 @@ pub struct DockerContainerStatus {
     #[orca(description = "Template `<Icon>`, falling back to the container's icon label.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    #[orca(description = "The icon is an orca icon served from `iconBase`.")]
     pub orca_icon: bool,
+    #[orca(description = "The container is in Unraid's docker autostart list.")]
     pub autostart: bool,
     #[orca(description = "Docker volumes mounted by the container (stored outside appdata).")]
     pub volumes_outside_appdata: Vec<String>,
@@ -1528,6 +1530,7 @@ pub struct DockerChange {
         description = "What the call applies (on a dry run, what execute would apply), including what it cannot."
     )]
     pub summary: String,
+    #[orca(description = "Path of the container's dockerMan template.")]
     pub template_path: String,
     #[orca(description = "The template to be written; secret values masked.")]
     pub template_xml: String,
@@ -1540,11 +1543,15 @@ pub struct DockerChange {
     #[orca(description = "Differences that are the point of the change.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intended_changes: Vec<String>,
+    #[orca(description = "Reasons the change cannot be applied. Must be empty.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blockers: Vec<String>,
     #[orca(description = "Every orca ownership label written, per container and volume.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<LabelWrite>,
+    #[orca(
+        description = "The root path used, template settings not applied, and whether there is nothing to apply."
+    )]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     #[orca(description = "The ordered steps, when `dryRun`.")]

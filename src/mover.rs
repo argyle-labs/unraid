@@ -99,7 +99,9 @@ pub struct UnraidMoverRunArgs {
 pub struct MoverRunOutput {
     #[orca(description = "Running before this call; a running mover is not started again.")]
     pub already_active: bool,
+    #[orca(description = "What starting the mover reported; empty when it was not started.")]
     pub applied: String,
+    #[orca(description = "The mover was started by this call.")]
     pub executed: bool,
 }
 

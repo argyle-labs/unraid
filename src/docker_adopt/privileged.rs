@@ -62,23 +62,13 @@ pub enum PrivilegedOp {
         backup_id: String,
     },
     #[orca(description = "Undo this run's WriteTemplate from its `backup_id`.")]
-    RestoreTemplate {
-        name: String,
-        backup_id: String,
-    },
-    SetAutostart {
-        name: String,
-        on: bool,
-    },
+    RestoreTemplate { name: String, backup_id: String },
+    #[orca(description = "Add or remove a container in Unraid's docker autostart list.")]
+    SetAutostart { name: String, on: bool },
     #[orca(description = "Turn a libvirt VM's autostart on or off with `virsh autostart`.")]
-    SetVmAutostart {
-        name: String,
-        on: bool,
-    },
+    SetVmAutostart { name: String, on: bool },
     #[orca(description = "Read a libvirt VM's domain XML, redacted as root; changes nothing.")]
-    ReadVmXml {
-        name: String,
-    },
+    ReadVmXml { name: String },
     #[orca(description = "Set a user share's SMB security and user lists (cfg + live conf).")]
     SetSmbShare {
         share: String,
@@ -102,12 +92,13 @@ pub enum PrivilegedOp {
     },
     #[orca(description = "Start Unraid's mover through emhttp.")]
     StartMover,
-    Rebuild {
-        name: String,
-    },
-    ClearIconCache {
-        name: String,
-    },
+    #[orca(
+        description = "Recreate a container from its dockerMan template with `rebuild_container`; fails when it has no template."
+    )]
+    Rebuild { name: String },
+    #[orca(description = "Delete a container's cached icon from both Unraid icon caches.")]
+    ClearIconCache { name: String },
+    #[orca(description = "Have dockerMan reload every template, re-caching container icons.")]
     RefreshIcons,
     #[orca(
         description = "Copy a stopped container's local docker volume into a root-only stage under `/mnt/user/appdata/<name>` and verify the copy."
@@ -143,14 +134,9 @@ pub enum PrivilegedOp {
     #[orca(
         description = "The content manifest of a plain local volume (with extended attributes when `xattrs`), to prove it unchanged since it was copied."
     )]
-    ManifestVolume {
-        volume: String,
-        xattrs: bool,
-    },
+    ManifestVolume { volume: String, xattrs: bool },
     #[orca(description = "Whether a plain local volume's data root is empty.")]
-    VolumeEmpty {
-        volume: String,
-    },
+    VolumeEmpty { volume: String },
     #[orca(
         description = "Move a compose stack directory to the planned `to`, which must equal `<root>-retired/<name>-compose-<date of run_id>`."
     )]

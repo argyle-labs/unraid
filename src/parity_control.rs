@@ -84,7 +84,9 @@ pub(crate) fn mutation_result(data: &Value, action: ParityAction) -> Result<Valu
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidParityControlArgs {
-    #[orca(description = "Required; `Option` only because args structs must be `Default`.")]
+    #[orca(
+        description = "Required. One of `start`, `start_correcting`, `pause`, `resume` or `cancel`."
+    )]
     #[arg(long, value_enum)]
     #[serde(default)]
     pub action: Option<ParityAction>,
