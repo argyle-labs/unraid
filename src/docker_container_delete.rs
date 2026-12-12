@@ -9,31 +9,29 @@ use crate::unit_provider::{ContainerDeleteOutput, container_delete_with, endpoin
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidDockerContainerDeleteArgs {
-    /// Container name or id.
+    #[orca(description = "Container name or id.")]
     #[arg(long)]
     pub name: String,
-    /// Stop a running container first, and act on a protected one.
+    #[orca(description = "Stop a running container first, and act on a protected one.")]
     #[arg(long, default_value_t = false)]
     #[serde(default)]
     pub force: bool,
-    /// Validate and report what would be removed; change nothing.
+    #[orca(description = "Validate and report what would be removed; change nothing.")]
     #[arg(long, default_value_t = false)]
     #[serde(default, alias = "dry_run")]
     pub dry_run: bool,
-    /// Registered unraid endpoint; optional when exactly one is registered.
+    #[orca(description = "Registered unraid endpoint; optional when exactly one is registered.")]
     #[arg(long)]
     #[serde(default)]
     pub endpoint: Option<String>,
 }
 
-/// Delete an Unraid-managed container. Refuses a running or protected
-/// container unless `force`, which stops it first. `dryRun: true` runs the
-/// same checks and only reports; admin is required for both.
 #[orca_tool(
     domain = "unraid",
     verb = "docker.container.delete",
     role = "admin",
-    execute_gated = false
+    execute_gated = false,
+    description = "Delete an Unraid-managed container. Refuses a running or protected container unless `force`, which stops it first. `dryRun: true` runs the same checks and only reports; admin is required for both."
 )]
 async fn unraid_docker_container_delete(
     args: UnraidDockerContainerDeleteArgs,

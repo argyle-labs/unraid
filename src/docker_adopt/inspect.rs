@@ -22,7 +22,7 @@ pub struct ContainerInspect {
     pub id: String,
     #[serde(default)]
     pub name: String,
-    /// Image id (`sha256:…`) the container runs.
+    #[orca(description = "Image id (`sha256:…`) the container runs.")]
     #[serde(default)]
     pub image: String,
     #[serde(default)]
@@ -53,7 +53,7 @@ pub struct ContainerConfig {
     pub cmd: Option<Vec<String>>,
     #[serde(default)]
     pub entrypoint: Option<Vec<String>>,
-    /// The image reference as given at create time (`repo:tag`).
+    #[orca(description = "The image reference as given at create time (`repo:tag`).")]
     #[serde(default)]
     pub image: String,
     #[serde(default)]

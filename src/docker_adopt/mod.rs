@@ -1352,7 +1352,7 @@ pub const ROOT_UNCHECKED_NOTE: &str =
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidDockerStatusArgs {
-    /// Base URL orca icons live under, for `orcaIcon` detection.
+    #[orca(description = "Base URL orca icons live under, for `orcaIcon` detection.")]
     #[arg(long)]
     #[serde(default, alias = "icon_base")]
     pub icon_base: Option<String>,
@@ -1365,20 +1365,22 @@ pub struct DockerContainerStatus {
     pub name: String,
     pub state: String,
     pub has_template: bool,
-    /// Value of `net.unraid.docker.managed` (`dockerman` when Unraid-managed).
+    #[orca(
+        description = "Value of `net.unraid.docker.managed` (`dockerman` when Unraid-managed)."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed: Option<String>,
-    /// Template `<Icon>`, falling back to the container's icon label.
+    #[orca(description = "Template `<Icon>`, falling back to the container's icon label.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     pub orca_icon: bool,
     pub autostart: bool,
-    /// Docker volumes mounted by the container (stored outside appdata).
+    #[orca(description = "Docker volumes mounted by the container (stored outside appdata).")]
     pub volumes_outside_appdata: Vec<String>,
-    /// Ownership labels the container lacks.
+    #[orca(description = "Ownership labels the container lacks.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_labels: Vec<String>,
-    /// Label coverage of each docker volume the container mounts.
+    #[orca(description = "Label coverage of each docker volume the container mounts.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<VolumeLabelStatus>,
 }
@@ -1388,16 +1390,16 @@ pub struct DockerContainerStatus {
 #[serde(rename_all = "camelCase")]
 pub struct VolumeLabelStatus {
     pub name: String,
-    /// Container path it is mounted at.
+    #[orca(description = "Container path it is mounted at.")]
     pub target: String,
     pub anonymous: bool,
-    /// Ownership labels the volume lacks.
+    #[orca(description = "Ownership labels the volume lacks.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_labels: Vec<String>,
 }
 
-/// How many resources on the host carry every ownership label.
 #[orca_struct]
+#[orca(description = "How many resources on the host carry every ownership label.")]
 #[derive(Debug, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelCoverage {
@@ -1484,10 +1486,11 @@ pub fn container_status(
     }
 }
 
-/// Per-container Unraid adoption state on this host: template, managed label,
-/// icon, autostart, docker volumes and orca ownership-label coverage, plus
-/// host-wide dangling and label-coverage counts.
-#[orca_tool(domain = "unraid", verb = "docker.status")]
+#[orca_tool(
+    domain = "unraid",
+    verb = "docker.status",
+    description = "Per-container Unraid adoption state on this host: template, managed label, icon, autostart, docker volumes and orca ownership-label coverage, plus host-wide dangling and label-coverage counts."
+)]
 async fn unraid_docker_status(
     args: UnraidDockerStatusArgs,
     _ctx: &ToolCtx,
@@ -1519,34 +1522,35 @@ pub struct DockerChange {
     pub dry_run: bool,
     pub tool: String,
     pub name: String,
-    /// True when execute would proceed: no fidelity diff and no blockers.
+    #[orca(description = "True when execute would proceed: no fidelity diff and no blockers.")]
     pub ready: bool,
-    /// What the call applies (on a dry run, what execute would apply),
-    /// including what it cannot.
+    #[orca(
+        description = "What the call applies (on a dry run, what execute would apply), including what it cannot."
+    )]
     pub summary: String,
     pub template_path: String,
-    /// The template to be written; secret values masked.
+    #[orca(description = "The template to be written; secret values masked.")]
     pub template_xml: String,
-    /// The `docker create` command dockerMan renders; secret values masked.
+    #[orca(description = "The `docker create` command dockerMan renders; secret values masked.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered_command: Option<String>,
-    /// Live vs rendered differences that block. Must be empty.
+    #[orca(description = "Live vs rendered differences that block. Must be empty.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fidelity_diff: Vec<String>,
-    /// Differences that are the point of the change.
+    #[orca(description = "Differences that are the point of the change.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intended_changes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blockers: Vec<String>,
-    /// Every orca ownership label written, per container and volume.
+    #[orca(description = "Every orca ownership label written, per container and volume.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<LabelWrite>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
-    /// The ordered steps, when `dryRun`.
+    #[orca(description = "The ordered steps, when `dryRun`.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<ExecutionPlan>,
-    /// Per-step results, when applied.
+    #[orca(description = "Per-step results, when applied.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<StepOutcome>,
 }
@@ -1555,7 +1559,7 @@ pub struct DockerChange {
 #[derive(Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelWrite {
-    /// `container` or `volume`.
+    #[orca(description = "`container` or `volume`.")]
     pub kind: String,
     pub name: String,
     pub labels: BTreeMap<String, String>,
@@ -1775,17 +1779,17 @@ fn split_deltas(deltas: Vec<Delta>, r: &Redactor) -> (Vec<String>, Vec<String>) 
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidDockerSetIconArgs {
-    /// Container whose template gets the icon.
+    #[orca(description = "Container whose template gets the icon.")]
     #[arg(long)]
     pub name: String,
-    /// argyle-labs repo whose `assets/icon-256.png` becomes the icon.
+    #[orca(description = "argyle-labs repo whose `assets/icon-256.png` becomes the icon.")]
     #[arg(long)]
     pub repo: String,
-    /// https base URL the repo lives under; its host must be allowlisted.
+    #[orca(description = "https base URL the repo lives under; its host must be allowlisted.")]
     #[arg(long)]
     #[serde(default, alias = "icon_base")]
     pub icon_base: Option<String>,
-    /// Apply. Omitted, returns the plan and changes nothing.
+    #[orca(description = "Apply. Omitted, returns the plan and changes nothing.")]
     #[arg(long)]
     #[serde(default)]
     pub execute: bool,
@@ -1854,18 +1858,13 @@ pub fn set_icon_blockers(s: &Snapshot) -> Vec<String> {
     b
 }
 
-/// Point a dockerMan-managed container's template at an argyle-labs repo
-/// icon, give it orca's ownership labels and convert its anonymous volumes
-/// to labeled ones, rebuild it (keeping its running/stopped state and
-/// autostart) and refresh both icon caches. Refuses unless the patched
-/// template reproduces the live container; changes nothing when it already
-/// has all of that.
 #[orca_tool(
     domain = "unraid",
     verb = "docker.set_icon",
     role = "admin",
     execute_gated = false,
-    reaches = ["privileged.apply"]
+    reaches = ["privileged.apply"],
+    description = "Point a dockerMan-managed container's template at an argyle-labs repo icon, give it orca's ownership labels and convert its anonymous volumes to labeled ones, rebuild it (keeping its running/stopped state and autostart) and refresh both icon caches. Refuses unless the patched template reproduces the live container; changes nothing when it already has all of that."
 )]
 async fn unraid_docker_set_icon(
     args: UnraidDockerSetIconArgs,
@@ -2083,45 +2082,42 @@ pub fn set_icon_patch(s: &Snapshot, live: &RunSpec, xml: &str) -> SetIconPatch {
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidDockerAdoptArgs {
-    /// Container to adopt (exact name).
+    #[orca(description = "Container to adopt (exact name).")]
     #[arg(long)]
     pub name: String,
-    /// argyle-labs repo whose `assets/icon-256.png` becomes the icon.
+    #[orca(description = "argyle-labs repo whose `assets/icon-256.png` becomes the icon.")]
     #[arg(long)]
     #[serde(default)]
     pub repo: Option<String>,
-    /// Copy each local docker volume into `/mnt/user/appdata/<name>/` and
-    /// mount that instead; the old volumes are removed once the copy is
-    /// verified and the recreated container runs.
+    #[orca(
+        description = "Copy each local docker volume into `/mnt/user/appdata/<name>/` and mount that instead; the old volumes are removed once the copy is verified and the recreated container runs."
+    )]
     #[arg(long)]
     #[serde(default, alias = "migrate_volumes")]
     pub migrate_volumes: bool,
-    /// Start with the array (Unraid autostart). Default: on if the container
-    /// is running or already listed.
+    #[orca(
+        description = "Start with the array (Unraid autostart). Default: on if the container is running or already listed."
+    )]
     #[arg(long)]
     #[serde(default)]
     pub autostart: Option<bool>,
-    /// https base URL the repo lives under; its host must be allowlisted.
+    #[orca(description = "https base URL the repo lives under; its host must be allowlisted.")]
     #[arg(long)]
     #[serde(default, alias = "icon_base")]
     pub icon_base: Option<String>,
-    /// Apply. Omitted, returns the plan and changes nothing.
+    #[orca(description = "Apply. Omitted, returns the plan and changes nothing.")]
     #[arg(long)]
     #[serde(default)]
     pub execute: bool,
 }
 
-/// Recreate a docker-run or compose container as an Unraid dockerMan
-/// container: write `my-<name>.xml`, prove dockerMan's rendered command
-/// reproduces the live container, rebuild through `rebuild_container`, then
-/// remove only what the container itself left behind. Refuses on any
-/// unexplained difference.
 #[orca_tool(
     domain = "unraid",
     verb = "docker.adopt",
     role = "admin",
     execute_gated = false,
-    reaches = ["privileged.apply"]
+    reaches = ["privileged.apply"],
+    description = "Recreate a docker-run or compose container as an Unraid dockerMan container: write `my-<name>.xml`, prove dockerMan's rendered command reproduces the live container, rebuild through `rebuild_container`, then remove only what the container itself left behind. Refuses on any unexplained difference."
 )]
 async fn unraid_docker_adopt(args: UnraidDockerAdoptArgs, ctx: &ToolCtx) -> Result<DockerChange> {
     const TOOL: &str = "unraid.docker.adopt";

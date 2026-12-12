@@ -26,7 +26,7 @@ pub(crate) const QEMU_DIR: &str = "/etc/libvirt/qemu";
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidVmXmlArgs {
-    /// Export only this VM; all defined VMs when omitted.
+    #[orca(description = "Export only this VM; all defined VMs when omitted.")]
     #[arg(long)]
     #[serde(default)]
     pub vm: Option<String>,
@@ -41,12 +41,12 @@ const SECRET_ELEMENTS: &[&str] = &["auth", "secret"];
 /// Inline credentials in URLs and option strings.
 const SECRET_VALUE_MARKERS: &[&str] = &["password=", "token=", "secret="];
 
-/// XML with its secrets removed.
 #[orca_struct]
+#[orca(description = "XML with its secrets removed.")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Redacted {
     pub xml: String,
-    /// True when anything was removed.
+    #[orca(description = "True when anything was removed.")]
     pub redacted: bool,
 }
 
@@ -176,9 +176,9 @@ pub struct VmXml {
     pub name: String,
     pub autostart: bool,
     pub xml: String,
-    /// Hex sha256 of `xml` as returned, for checksum-verified backup.
+    #[orca(description = "Hex sha256 of `xml` as returned, for checksum-verified backup.")]
     pub sha256: String,
-    /// True when secrets were removed from `xml`.
+    #[orca(description = "True when secrets were removed from `xml`.")]
     pub redacted: bool,
 }
 
@@ -239,8 +239,7 @@ pub(crate) fn read_redacted_as_root(name: &str) -> Result<String> {
     Ok(plugin_toolkit::serde_json::to_string(&redact(&raw)?)?)
 }
 
-/// Export this machine's libvirt VM definitions with checksums. Read-only.
-#[orca_tool(domain = "unraid", verb = "vm.xml", role = "admin", reaches = ["privileged.apply"])]
+#[orca_tool(domain = "unraid", verb = "vm.xml", role = "admin", reaches = ["privileged.apply"], description = "Export this machine's libvirt VM definitions with checksums. Read-only.")]
 async fn unraid_vm_xml(args: UnraidVmXmlArgs, ctx: &ToolCtx) -> Result<VmXmlOutput> {
     require_admin("unraid.vm.xml", ctx.caller().as_ref())?;
     crate::vm_availability::require().await?;

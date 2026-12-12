@@ -59,14 +59,16 @@ impl Paths {
 #[serde(rename_all = "camelCase")]
 pub struct FsidExport {
     pub path: String,
-    /// User share name; empty for disk and pool exports.
+    #[orca(description = "User share name; empty for disk and pool exports.")]
     pub share: String,
     pub fsid: String,
-    /// The fsid the per-server plan gives this share; empty for non-share exports.
+    #[orca(
+        description = "The fsid the per-server plan gives this share; empty for non-share exports."
+    )]
     pub planned_fsid: String,
-    /// Clients holding a mount of this path or below it (NFSv3), plus every
-    /// NFSv4 client, which cannot be attributed to one export. Empty for
-    /// `read` callers, who get only `mountCount`.
+    #[orca(
+        description = "Clients holding a mount of this path or below it (NFSv3), plus every NFSv4 client, which cannot be attributed to one export. Empty for `read` callers, who get only `mountCount`."
+    )]
     pub mounted_by: Vec<String>,
     pub mount_count: u32,
 }
@@ -83,11 +85,13 @@ pub struct FsidDuplicate {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct FsidReport {
-    /// HMAC-SHA256(install secret, context || flashGUID), first 128 bits, hex.
+    #[orca(
+        description = "HMAC-SHA256(install secret, context || flashGUID), first 128 bits, hex."
+    )]
     pub server_key: String,
     pub exports: Vec<FsidExport>,
     pub duplicates: Vec<FsidDuplicate>,
-    /// Why client mounts could not be read; empty when they were.
+    #[orca(description = "Why client mounts could not be read; empty when they were.")]
     pub mounts_unknown: String,
 }
 
@@ -399,11 +403,12 @@ pub(crate) fn report_in(p: &Paths, secret: &str, show_clients: bool) -> Result<F
 #[serde(rename_all = "camelCase")]
 pub struct UnraidNfsFsidsArgs {}
 
-/// Report this host's NFS fsids, duplicates among them, the planned fsid for
-/// each user share, and which clients hold mounts. The serverKey secret is
-/// read once per plugin process, so planned fsids stay stable; a rotated
-/// secret takes effect on plugin restart.
-#[orca_tool(domain = "unraid", verb = "nfs.fsids", role = "read")]
+#[orca_tool(
+    domain = "unraid",
+    verb = "nfs.fsids",
+    role = "read",
+    description = "Report this host's NFS fsids, duplicates among them, the planned fsid for each user share, and which clients hold mounts. The serverKey secret is read once per plugin process, so planned fsids stay stable; a rotated secret takes effect on plugin restart."
+)]
 async fn unraid_nfs_fsids(_args: UnraidNfsFsidsArgs, ctx: &ToolCtx) -> Result<FsidReport> {
     let secret = install_secret()?;
     let show = shows_clients(ctx);
