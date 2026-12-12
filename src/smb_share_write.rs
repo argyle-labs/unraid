@@ -339,12 +339,15 @@ pub struct UnraidSmbShareSetArgs {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SmbShareSetOutput {
+    #[orca(description = "The user share.")]
     pub share: String,
+    #[orca(description = "The SMB security mode set.")]
     pub security: String,
     #[orca(description = "The access lines the live section gets.")]
     pub access: Vec<String>,
     #[orca(description = "The root side's report; empty for a dry run.")]
     pub applied: String,
+    #[orca(description = "The change was applied by this call; false for a dry run.")]
     pub executed: bool,
 }
 

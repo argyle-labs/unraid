@@ -540,7 +540,9 @@ pub struct UnraidShareUpdateArgs {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareUpdateOutput {
+    #[orca(description = "The share's placement before this call.")]
     pub current: Placement,
+    #[orca(description = "The placement the call applies (or would).")]
     pub target: Placement,
     #[orca(description = "The cfg fields set (or that would be).")]
     pub changes: Vec<String>,
@@ -548,7 +550,11 @@ pub struct ShareUpdateOutput {
     pub blocked: Option<String>,
     #[orca(description = "The calls that apply the placement safely, when blocked.")]
     pub plan: Vec<String>,
+    #[orca(description = "What applying the placement reported; empty when it was not applied.")]
     pub applied: String,
+    #[orca(
+        description = "The placement was applied by this call; false for a dry run or when blocked."
+    )]
     pub executed: bool,
 }
 

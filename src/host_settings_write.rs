@@ -221,6 +221,7 @@ pub struct HostSettingsSetOutput {
     pub time: Option<Value>,
     #[orca(description = "Why execute would be refused (e.g. the array is not stopped).")]
     pub blockers: Vec<String>,
+    #[orca(description = "The change was applied by this call; false for a dry run.")]
     pub executed: bool,
 }
 

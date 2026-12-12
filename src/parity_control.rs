@@ -104,11 +104,13 @@ pub struct UnraidParityControlArgs {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ParityControlOutput {
+    #[orca(description = "The parity action requested.")]
     pub action: ParityAction,
     #[orca(
         description = "Dry run: the variables that would be sent. Executed: the mutation's JSON result as returned by Unraid."
     )]
     pub result: Value,
+    #[orca(description = "The change was applied by this call; false for a dry run.")]
     pub executed: bool,
 }
 

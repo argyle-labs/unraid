@@ -126,7 +126,9 @@ pub struct UnraidVmAutostartArgs {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct VmAutostartOutput {
+    #[orca(description = "The VM's name.")]
     pub vm: String,
+    #[orca(description = "The requested autostart state.")]
     pub enabled: bool,
     #[orca(description = "False when autostart was already in the requested state.")]
     pub changed: bool,

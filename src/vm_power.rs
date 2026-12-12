@@ -89,7 +89,9 @@ pub struct UnraidVmPowerArgs {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct VmPowerOutput {
+    #[orca(description = "The VM's id.")]
     pub id: String,
+    #[orca(description = "The power action sent (or that would be).")]
     pub action: String,
     #[orca(description = "False for a dry run: the VM was resolved but nothing was sent.")]
     pub executed: bool,
