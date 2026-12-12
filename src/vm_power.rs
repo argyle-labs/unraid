@@ -69,17 +69,17 @@ pub(crate) fn mutation_result(data: &Value, field: &str, action: &str) -> Result
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidVmPowerArgs {
-    /// VM domain id or exact name.
+    #[orca(description = "VM domain id or exact name.")]
     #[arg(long)]
     pub vm: String,
-    /// start | stop | force_stop | reboot | pause | resume.
+    #[orca(description = "start | stop | force_stop | reboot | pause | resume.")]
     #[arg(long)]
     pub action: String,
-    /// Registered unraid endpoint; optional when exactly one is registered.
+    #[orca(description = "Registered unraid endpoint; optional when exactly one is registered.")]
     #[arg(long)]
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// Apply the change. Without it the call only reports what it would do.
+    #[orca(description = "Apply the change. Without it the call only reports what it would do.")]
     #[arg(long, default_value_t = false)]
     #[serde(default)]
     pub execute: bool,
@@ -91,13 +91,13 @@ pub struct UnraidVmPowerArgs {
 pub struct VmPowerOutput {
     pub id: String,
     pub action: String,
-    /// False for a dry run: the VM was resolved but nothing was sent.
+    #[orca(description = "False for a dry run: the VM was resolved but nothing was sent.")]
     pub executed: bool,
 }
 
-/// Change a VM's power state. Dry-run unless `execute: true`; admin is
-/// required for both.
 #[orca_tool(
+    id = "01a267cc-497e-74c5-8e2e-26b72c92ec44",
+    description = "Change a VM's power state. Dry-run unless `execute: true`; admin is required for both.",
     domain = "unraid",
     verb = "vm.power",
     role = "admin",

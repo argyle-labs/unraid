@@ -49,11 +49,11 @@ const PAUSE_OPEN_FILES: &str = "pause clients holding the share's files open (e.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Placement {
-    /// `array` or a pool name.
+    #[orca(description = "`array` or a pool name.")]
     pub primary: String,
-    /// `none`, `array` or a pool name.
+    #[orca(description = "`none`, `array` or a pool name.")]
     pub secondary: String,
-    /// `none`, `primaryToSecondary` or `secondaryToPrimary`.
+    #[orca(description = "`none`, `primaryToSecondary` or `secondaryToPrimary`.")]
     pub mover_action: String,
 }
 
@@ -131,11 +131,11 @@ impl Placement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocationUsage {
-    /// A pool name, or `array` for all array disks together.
+    #[orca(description = "A pool name, or `array` for all array disks together.")]
     pub location: String,
     pub bytes: u64,
     pub files: u64,
-    /// The walk hit its time limit: `bytes` and `files` are a lower bound.
+    #[orca(description = "The walk hit its time limit: `bytes` and `files` are a lower bound.")]
     pub truncated: bool,
 }
 
@@ -313,8 +313,9 @@ pub struct ShareDetail {
     pub cache_pool: String,
     pub cache_pool2: String,
     pub usage: Vec<LocationUsage>,
-    /// A location's walk hit its time limit: its `bytes` and `files` are a
-    /// lower bound.
+    #[orca(
+        description = "A location's walk hit its time limit: its `bytes` and `files` are a lower bound."
+    )]
     pub truncated: bool,
 }
 
@@ -484,13 +485,16 @@ async fn within<T>(limit: Duration, work: impl Future<Output = Result<T>>) -> Re
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidShareDetailArgs {
-    /// User share name (`/mnt/user/<share>`).
+    #[orca(description = "User share name (`/mnt/user/<share>`).")]
     pub share: String,
 }
 
-/// A share's primary and secondary storage, mover action, and the bytes it
-/// holds on each pool and on the array.
-#[orca_tool(domain = "unraid", verb = "share.detail")]
+#[orca_tool(
+    id = "01a267cc-4979-763d-a26a-31324fb19aff",
+    domain = "unraid",
+    verb = "share.detail",
+    description = "A share's primary and secondary storage, mover action, and the bytes it holds on each pool and on the array."
+)]
 async fn unraid_share_detail(args: UnraidShareDetailArgs, _ctx: &ToolCtx) -> Result<ShareDetail> {
     let share = args.share.clone();
     off_reactor(&share, move || detail_in(&live(), &args.share)).await
@@ -500,30 +504,34 @@ async fn unraid_share_detail(args: UnraidShareDetailArgs, _ctx: &ToolCtx) -> Res
 #[derive(Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidShareUpdateArgs {
-    /// User share name (`/mnt/user/<share>`).
+    #[orca(description = "User share name (`/mnt/user/<share>`).")]
     #[arg(long)]
     pub share: String,
-    /// `array` or a pool name; the current primary when omitted. Giving
-    /// `primary` without `secondary`/`moverAction` sets them to none.
+    #[orca(
+        description = "`array` or a pool name; the current primary when omitted. Giving `primary` without `secondary`/`moverAction` sets them to none."
+    )]
     #[arg(long)]
     #[serde(default)]
     pub primary: Option<String>,
-    /// `none`, `array` or a pool name. When omitted: `none` if `primary` is
-    /// given, else the current secondary.
+    #[orca(
+        description = "`none`, `array` or a pool name. When omitted: `none` if `primary` is given, else the current secondary."
+    )]
     #[arg(long)]
     #[serde(default)]
     pub secondary: Option<String>,
-    /// `none`, `primaryToSecondary` or `secondaryToPrimary`. When omitted:
-    /// `none` if `primary` is given, else the current mover action.
+    #[orca(
+        description = "`none`, `primaryToSecondary` or `secondaryToPrimary`. When omitted: `none` if `primary` is given, else the current mover action."
+    )]
     #[arg(long)]
     #[serde(default)]
     pub mover_action: Option<String>,
-    /// Minimum free space, in KiB, a disk must keep for new files to land on
-    /// it; left as it is when omitted.
+    #[orca(
+        description = "Minimum free space, in KiB, a disk must keep for new files to land on it; left as it is when omitted."
+    )]
     #[arg(long)]
     #[serde(default)]
     pub floor_kib: Option<u64>,
-    /// Only report what would change.
+    #[orca(description = "Only report what would change.")]
     #[arg(long, default_value_t = false)]
     #[serde(default)]
     pub dry_run: bool,
@@ -535,11 +543,11 @@ pub struct UnraidShareUpdateArgs {
 pub struct ShareUpdateOutput {
     pub current: Placement,
     pub target: Placement,
-    /// The cfg fields set (or that would be).
+    #[orca(description = "The cfg fields set (or that would be).")]
     pub changes: Vec<String>,
-    /// Why the placement was not applied: files would be left behind.
+    #[orca(description = "Why the placement was not applied: files would be left behind.")]
     pub blocked: Option<String>,
-    /// The calls that apply the placement safely, when blocked.
+    #[orca(description = "The calls that apply the placement safely, when blocked.")]
     pub plan: Vec<String>,
     pub applied: String,
     pub executed: bool,
@@ -695,9 +703,9 @@ fn plan_in(host: &Host, args: &UnraidShareUpdateArgs, mover_active: bool) -> Res
     })
 }
 
-/// Set a share's primary storage, secondary storage and mover action, live
-/// through emhttp. Refused with a plan when files would be left behind.
 #[orca_tool(
+    id = "01a267cc-4979-77b5-bc0d-8ddcce4dc131",
+    description = "Set a share's primary storage, secondary storage and mover action, live through emhttp. Refused with a plan when files would be left behind.",
     domain = "unraid",
     verb = "share.update",
     role = "admin",

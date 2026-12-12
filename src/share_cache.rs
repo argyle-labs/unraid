@@ -56,10 +56,10 @@ pub(crate) const EDIT_FIELDS: &[(&str, &str)] = &[
 #[serde(rename_all = "camelCase")]
 pub struct ShareCache {
     pub share: String,
-    /// no | yes | only | prefer.
+    #[orca(description = "no | yes | only | prefer.")]
     pub use_cache: String,
     pub cache_pool: String,
-    /// Minimum free space, in KiB, before a disk stops receiving new files.
+    #[orca(description = "Minimum free space, in KiB, before a disk stops receiving new files.")]
     pub floor: String,
 }
 
@@ -378,7 +378,7 @@ pub(crate) fn apply(
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidShareCacheArgs {
-    /// Only this share; all shares when omitted.
+    #[orca(description = "Only this share; all shares when omitted.")]
     #[arg(long)]
     #[serde(default)]
     pub share: Option<String>,
@@ -405,8 +405,12 @@ pub(crate) fn list_in(ini: &Path, share: Option<&str>) -> Result<Vec<ShareCache>
     }
 }
 
-/// Report each share's cache mode, pool and floor.
-#[orca_tool(domain = "unraid", verb = "share.cache")]
+#[orca_tool(
+    id = "01a267cc-497b-7861-86dd-ef538bcebb73",
+    domain = "unraid",
+    verb = "share.cache",
+    description = "Report each share's cache mode, pool and floor."
+)]
 async fn unraid_share_cache(
     args: UnraidShareCacheArgs,
     _ctx: &ToolCtx,

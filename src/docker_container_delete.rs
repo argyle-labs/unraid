@@ -9,27 +9,26 @@ use crate::unit_provider::{ContainerDeleteOutput, container_delete_with, endpoin
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidDockerContainerDeleteArgs {
-    /// Container name or id.
+    #[orca(description = "Container id.")]
     #[arg(long)]
-    pub name: String,
-    /// Stop a running container first, and act on a protected one.
+    pub id: String,
+    #[orca(description = "Stop a running container first, and act on a protected one.")]
     #[arg(long, default_value_t = false)]
     #[serde(default)]
     pub force: bool,
-    /// Validate and report what would be removed; change nothing.
+    #[orca(description = "Validate and report what would be removed; change nothing.")]
     #[arg(long, default_value_t = false)]
-    #[serde(default, alias = "dry_run")]
+    #[serde(default)]
     pub dry_run: bool,
-    /// Registered unraid endpoint; optional when exactly one is registered.
+    #[orca(description = "Registered unraid endpoint; optional when exactly one is registered.")]
     #[arg(long)]
     #[serde(default)]
     pub endpoint: Option<String>,
 }
 
-/// Delete an Unraid-managed container. Refuses a running or protected
-/// container unless `force`, which stops it first. `dryRun: true` runs the
-/// same checks and only reports; admin is required for both.
 #[orca_tool(
+    id = "01a267cc-4983-76cc-afc4-7ffc90e11553",
+    description = "Delete an Unraid-managed container. Refuses a running or protected container unless `force`, which stops it first. `dryRun: true` runs the same checks and only reports; admin is required for both.",
     domain = "unraid",
     verb = "docker.container.delete",
     role = "admin",
@@ -47,7 +46,7 @@ async fn unraid_docker_container_delete(
         &client,
         &row.name,
         &protected,
-        &args.name,
+        &args.id,
         args.force,
         args.dry_run,
     )
@@ -62,7 +61,7 @@ mod tests {
     fn dry_run_requires_admin() {
         for role in [Some("user"), None] {
             let args = UnraidDockerContainerDeleteArgs {
-                name: "plex".into(),
+                id: "plex".into(),
                 force: false,
                 dry_run: true,
                 endpoint: None,
@@ -78,13 +77,13 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_parses_camel_and_snake_case() {
+    fn dry_run_parses_camel_case_only() {
         use plugin_toolkit::serde_json::{from_value, json};
         let a: UnraidDockerContainerDeleteArgs =
-            from_value(json!({"name": "plex", "dryRun": true})).unwrap();
+            from_value(json!({"id": "plex", "dryRun": true})).unwrap();
         let b: UnraidDockerContainerDeleteArgs =
-            from_value(json!({"name": "plex", "dry_run": true, "force": true})).unwrap();
+            from_value(json!({"id": "plex", "dry_run": true, "force": true})).unwrap();
         assert!(a.dry_run && !a.force);
-        assert!(b.dry_run && b.force);
+        assert!(!b.dry_run && b.force);
     }
 }

@@ -1010,10 +1010,10 @@ fn container_delete_refuses_running_without_force_in_both_modes() {
     let (dry, live, n) = rt.block_on(async {
         let s = delete_server().await;
         let c = client(&s);
-        let dry = container_delete_with(&c, "willow", &prot(), "plex", false, true)
+        let dry = container_delete_with(&c, "willow", &prot(), PLEX, false, true)
             .await
             .unwrap_err();
-        let live = container_delete_with(&c, "willow", &prot(), "plex", false, false)
+        let live = container_delete_with(&c, "willow", &prot(), PLEX, false, false)
             .await
             .unwrap_err();
         (dry, live, mutation_bodies(&s).await.len())
@@ -1028,7 +1028,7 @@ fn container_delete_dry_run_reports_without_mutating() {
     let rt = rt();
     let (out, n) = rt.block_on(async {
         let s = delete_server().await;
-        let out = container_delete_with(&client(&s), "willow", &prot(), "plex", true, true)
+        let out = container_delete_with(&client(&s), "willow", &prot(), PLEX, true, true)
             .await
             .unwrap();
         (out, mutation_bodies(&s).await.len())
@@ -1048,7 +1048,7 @@ fn container_delete_forced_stops_then_removes_container_only() {
     let rt = rt();
     let (out, bodies) = rt.block_on(async {
         let s = delete_server().await;
-        let out = container_delete_with(&client(&s), "willow", &prot(), "plex", true, false)
+        let out = container_delete_with(&client(&s), "willow", &prot(), PLEX, true, false)
             .await
             .unwrap();
         (out, mutation_bodies(&s).await)
@@ -1073,7 +1073,7 @@ fn container_delete_skips_stop_for_a_stopped_container() {
     let rt = rt();
     let (out, bodies) = rt.block_on(async {
         let s = delete_server().await;
-        let out = container_delete_with(&client(&s), "willow", &prot(), "plex-dev", false, false)
+        let out = container_delete_with(&client(&s), "willow", &prot(), PLEX2, false, false)
             .await
             .unwrap();
         (out, mutation_bodies(&s).await)
@@ -1093,7 +1093,7 @@ fn container_delete_refuses_orca_even_with_force() {
     let rt = rt();
     let (err, n) = rt.block_on(async {
         let s = delete_server().await;
-        let err = container_delete_with(&client(&s), "willow", &prot(), "orca", true, false)
+        let err = container_delete_with(&client(&s), "willow", &prot(), ORCA, true, false)
             .await
             .unwrap_err();
         (err, mutation_bodies(&s).await.len())

@@ -84,15 +84,15 @@ pub(crate) fn mutation_result(data: &Value, action: ParityAction) -> Result<Valu
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidParityControlArgs {
-    /// Required; `Option` only because args structs must be `Default`.
+    #[orca(description = "Required; `Option` only because args structs must be `Default`.")]
     #[arg(long, value_enum)]
     #[serde(default)]
     pub action: Option<ParityAction>,
-    /// Registered unraid endpoint; optional when exactly one is registered.
+    #[orca(description = "Registered unraid endpoint; optional when exactly one is registered.")]
     #[arg(long)]
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// Apply the change. Without it the call only reports what it would do.
+    #[orca(description = "Apply the change. Without it the call only reports what it would do.")]
     #[arg(long, default_value_t = false)]
     #[serde(default)]
     pub execute: bool,
@@ -103,15 +103,16 @@ pub struct UnraidParityControlArgs {
 #[serde(rename_all = "camelCase")]
 pub struct ParityControlOutput {
     pub action: ParityAction,
-    /// Dry run: the variables that would be sent. Executed: the mutation's
-    /// JSON result as returned by Unraid.
+    #[orca(
+        description = "Dry run: the variables that would be sent. Executed: the mutation's JSON result as returned by Unraid."
+    )]
     pub result: Value,
     pub executed: bool,
 }
 
-/// Control a parity check. Dry-run unless `execute: true`; admin is required
-/// for both.
 #[orca_tool(
+    id = "01a267cc-497f-7d3f-837c-d002a239b7d7",
+    description = "Control a parity check. Dry-run unless `execute: true`; admin is required for both.",
     domain = "unraid",
     verb = "parity.control",
     role = "admin",

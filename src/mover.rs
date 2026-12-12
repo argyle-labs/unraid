@@ -75,8 +75,12 @@ pub(crate) fn status() -> Result<MoverStatus> {
 #[serde(rename_all = "camelCase")]
 pub struct UnraidMoverStatusArgs {}
 
-/// Whether the mover is running.
-#[orca_tool(domain = "unraid", verb = "mover.status")]
+#[orca_tool(
+    id = "01a267cc-4978-7df7-8041-9747ad18799d",
+    domain = "unraid",
+    verb = "mover.status",
+    description = "Whether the mover is running."
+)]
 async fn unraid_mover_status(_args: UnraidMoverStatusArgs, _ctx: &ToolCtx) -> Result<MoverStatus> {
     status()
 }
@@ -84,7 +88,7 @@ async fn unraid_mover_status(_args: UnraidMoverStatusArgs, _ctx: &ToolCtx) -> Re
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidMoverRunArgs {
-    /// Only report whether the mover would be started.
+    #[orca(description = "Only report whether the mover would be started.")]
     #[arg(long, default_value_t = false)]
     #[serde(default)]
     pub dry_run: bool,
@@ -94,14 +98,15 @@ pub struct UnraidMoverRunArgs {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MoverRunOutput {
-    /// Running before this call; a running mover is not started again.
+    #[orca(description = "Running before this call; a running mover is not started again.")]
     pub already_active: bool,
     pub applied: String,
     pub executed: bool,
 }
 
-/// Start the mover. Poll `unraid.mover.status` until `active` is false.
 #[orca_tool(
+    id = "01a267cc-4978-7ef5-a49f-04b3c9606cd4",
+    description = "Start the mover. Poll `unraid.mover.status` until `active` is false.",
     domain = "unraid",
     verb = "mover.run",
     role = "admin",

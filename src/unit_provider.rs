@@ -63,7 +63,7 @@ pub struct ActionPayload {
     #[serde(default)]
     pub force: bool,
     /// Return the plan and change nothing. Omitted, applies.
-    #[serde(default, rename = "dryRun", alias = "dry_run")]
+    #[serde(default, rename = "dryRun")]
     pub dry_run: bool,
 }
 
@@ -80,7 +80,7 @@ pub struct AutostartPayload {
     #[serde(default)]
     pub wait: Option<i64>,
     /// Return the plan and change nothing. Omitted, applies.
-    #[serde(default, rename = "dryRun", alias = "dry_run")]
+    #[serde(default, rename = "dryRun")]
     pub dry_run: bool,
 }
 
@@ -95,7 +95,7 @@ pub struct RemovePayload {
     #[serde(default)]
     pub force: bool,
     /// Return the plan and change nothing. Omitted, applies.
-    #[serde(default, rename = "dryRun", alias = "dry_run")]
+    #[serde(default, rename = "dryRun")]
     pub dry_run: bool,
 }
 
@@ -190,6 +190,14 @@ pub(crate) fn resolve<'a>(containers: &'a [Container], target: &str) -> Result<&
         [] => bail!("no container with id or name '{target}'"),
         _ => bail!("container name '{target}' is ambiguous; pass its id"),
     }
+}
+
+fn resolve_id<'a>(containers: &'a [Container], id: &str) -> Result<&'a Container> {
+    let id = id.trim();
+    containers
+        .iter()
+        .find(|c| !id.is_empty() && (c.id == id || bare_id(&c.id) == bare_id(id)))
+        .ok_or_else(|| anyhow!("no container with id '{id}'"))
 }
 
 fn image_repo(image: &str) -> &str {
@@ -819,12 +827,12 @@ pub(crate) async fn container_delete_with(
     client: &Client,
     endpoint: &str,
     protected: &[String],
-    name: &str,
+    id: &str,
     force: bool,
     dry_run: bool,
 ) -> Result<ContainerDeleteOutput> {
     let all = containers(client).await?;
-    let c = resolve(&all, name)?;
+    let c = resolve_id(&all, id)?;
     refuse_orca(c)?;
     warn_unmatched(endpoint, &all, protected);
     let protected_by = protected_match(c, protected);
