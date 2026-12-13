@@ -43,47 +43,40 @@ const MAX_INSPECT_BYTES: usize = 1 << 20;
     deny_unknown_fields
 )]
 pub enum PrivilegedOp {
-    /// Proves a root path exists; changes nothing.
+    #[orca(description = "Proves a root path exists; changes nothing.")]
     Ping,
-    /// Write `my-<name>.xml`, first saving the existing one (or a "there was
-    /// none" sentinel) under this run's `backup_id`.
+    #[orca(
+        description = "Write `my-<name>.xml`, first saving the existing one (or a \"there was none\" sentinel) under this run's `backup_id`."
+    )]
     WriteTemplate {
         name: String,
         xml: String,
         backup_id: String,
     },
-    /// Save the original `docker inspect` next to the template; never overwrites.
+    #[orca(
+        description = "Save the original `docker inspect` next to the template; never overwrites."
+    )]
     SaveInspect {
         name: String,
         json: String,
         backup_id: String,
     },
-    /// Undo this run's WriteTemplate from its `backup_id`.
-    RestoreTemplate {
-        name: String,
-        backup_id: String,
-    },
-    SetAutostart {
-        name: String,
-        on: bool,
-    },
-    /// Turn a libvirt VM's autostart on or off with `virsh autostart`.
-    SetVmAutostart {
-        name: String,
-        on: bool,
-    },
-    /// Read a libvirt VM's domain XML, redacted as root; changes nothing.
-    ReadVmXml {
-        name: String,
-    },
-    /// Set a user share's SMB security and user lists (cfg + live conf).
+    #[orca(description = "Undo this run's WriteTemplate from its `backup_id`.")]
+    RestoreTemplate { name: String, backup_id: String },
+    #[orca(description = "Add or remove a container in Unraid's docker autostart list.")]
+    SetAutostart { name: String, on: bool },
+    #[orca(description = "Turn a libvirt VM's autostart on or off with `virsh autostart`.")]
+    SetVmAutostart { name: String, on: bool },
+    #[orca(description = "Read a libvirt VM's domain XML, redacted as root; changes nothing.")]
+    ReadVmXml { name: String },
+    #[orca(description = "Set a user share's SMB security and user lists (cfg + live conf).")]
     SetSmbShare {
         share: String,
         security: String,
         read_list: Vec<String>,
         write_list: Vec<String>,
     },
-    /// Set a user share's cache mode, pool and/or floor through emhttp.
+    #[orca(description = "Set a user share's cache mode, pool and/or floor through emhttp.")]
     SetShareCache {
         share: String,
         use_cache: Option<String>,
@@ -91,60 +84,62 @@ pub enum PrivilegedOp {
         #[serde(default)]
         cache_pool2: Option<String>,
         floor_kib: Option<u64>,
-        /// Disks and pools under `/mnt` that must hold none of the share's
-        /// files, re-checked as root right before the write.
+        #[orca(
+            description = "Disks and pools under `/mnt` that must hold none of the share's files, re-checked as root right before the write."
+        )]
         #[serde(default)]
         require_empty: Vec<String>,
     },
-    /// Start Unraid's mover through emhttp.
+    #[orca(description = "Start Unraid's mover through emhttp.")]
     StartMover,
-    Rebuild {
-        name: String,
-    },
-    ClearIconCache {
-        name: String,
-    },
+    #[orca(
+        description = "Recreate a container from its dockerMan template with `rebuild_container`; fails when it has no template."
+    )]
+    Rebuild { name: String },
+    #[orca(description = "Delete a container's cached icon from both Unraid icon caches.")]
+    ClearIconCache { name: String },
+    #[orca(description = "Have dockerMan reload every template, re-caching container icons.")]
     RefreshIcons,
-    /// Copy a stopped container's local docker volume into a root-only
-    /// stage under `/mnt/user/appdata/<name>` and verify the copy.
+    #[orca(
+        description = "Copy a stopped container's local docker volume into a root-only stage under `/mnt/user/appdata/<name>` and verify the copy."
+    )]
     CopyVolume {
         name: String,
         volume: String,
         dest_suffix: String,
         nonce: String,
     },
-    /// Remove this run's staged copy. Never touches an exposed one.
+    #[orca(description = "Remove this run's staged copy. Never touches an exposed one.")]
     RemoveCopy {
         name: String,
         dest_suffix: String,
         nonce: String,
     },
-    /// Move this run's staged copy to `<name>/<dest_suffix>`, where the
-    /// template mounts it.
+    #[orca(
+        description = "Move this run's staged copy to `<name>/<dest_suffix>`, where the template mounts it."
+    )]
     ExposeCopy {
         name: String,
         dest_suffix: String,
         nonce: String,
     },
-    /// Copy a stopped container's anonymous volume `from` into the empty
-    /// volume `to` orca created for it, and verify the copy.
+    #[orca(
+        description = "Copy a stopped container's anonymous volume `from` into the empty volume `to` orca created for it, and verify the copy."
+    )]
     CopyIntoVolume {
         name: String,
         from: String,
         to: String,
     },
-    /// The content manifest of a plain local volume (with extended
-    /// attributes when `xattrs`), to prove it unchanged since it was copied.
-    ManifestVolume {
-        volume: String,
-        xattrs: bool,
-    },
-    /// Whether a plain local volume's data root is empty.
-    VolumeEmpty {
-        volume: String,
-    },
-    /// Move a compose stack directory to the planned `to`, which must equal
-    /// `<root>-retired/<name>-compose-<date of run_id>`.
+    #[orca(
+        description = "The content manifest of a plain local volume (with extended attributes when `xattrs`), to prove it unchanged since it was copied."
+    )]
+    ManifestVolume { volume: String, xattrs: bool },
+    #[orca(description = "Whether a plain local volume's data root is empty.")]
+    VolumeEmpty { volume: String },
+    #[orca(
+        description = "Move a compose stack directory to the planned `to`, which must equal `<root>-retired/<name>-compose-<date of run_id>`."
+    )]
     RetireStack {
         name: String,
         project: String,

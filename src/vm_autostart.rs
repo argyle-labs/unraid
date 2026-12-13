@@ -110,13 +110,13 @@ pub(crate) async fn run_virsh(args: Vec<String>) -> Result<String> {
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidVmAutostartArgs {
-    /// Exact VM name (the libvirt domain name).
+    #[orca(description = "Exact VM name (the libvirt domain name).")]
     #[arg(long)]
     pub vm: String,
-    /// Desired autostart state.
+    #[orca(description = "Desired autostart state.")]
     #[arg(long)]
     pub enabled: bool,
-    /// Apply the change. Without it the call only reports what it would do.
+    #[orca(description = "Apply the change. Without it the call only reports what it would do.")]
     #[arg(long, default_value_t = false)]
     #[serde(default)]
     pub execute: bool,
@@ -126,23 +126,25 @@ pub struct UnraidVmAutostartArgs {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct VmAutostartOutput {
+    #[orca(description = "The VM's name.")]
     pub vm: String,
+    #[orca(description = "The requested autostart state.")]
     pub enabled: bool,
-    /// False when autostart was already in the requested state.
+    #[orca(description = "False when autostart was already in the requested state.")]
     pub changed: bool,
-    /// True only when the change was applied: false for a dry run (where
-    /// `changed` is what would happen) and for a no-op.
+    #[orca(
+        description = "True only when the change was applied: false for a dry run (where `changed` is what would happen) and for a no-op."
+    )]
     pub executed: bool,
 }
 
-/// Set a VM's autostart flag on this machine (local virsh). Dry-run unless
-/// `execute: true`; admin is required for both.
 #[orca_tool(
     domain = "unraid",
     verb = "vm.autostart",
     role = "admin",
     execute_gated = false,
-    reaches = ["privileged.apply"]
+    reaches = ["privileged.apply"],
+    description = "Set a VM's autostart flag on this machine (local virsh). Dry-run unless `execute: true`; admin is required for both."
 )]
 async fn unraid_vm_autostart(
     args: UnraidVmAutostartArgs,

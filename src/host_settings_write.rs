@@ -29,34 +29,34 @@ const TIME_DOC: &str = "mutation SetTime($input: UpdateSystemTimeInput!) \
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidHostSettingsSetArgs {
-    /// Server name. Needs the array stopped.
+    #[orca(description = "Server name. Needs the array stopped.")]
     #[arg(long)]
     #[serde(default)]
     pub name: Option<String>,
-    /// Server description. Needs the array stopped.
+    #[orca(description = "Server description. Needs the array stopped.")]
     #[arg(long)]
     #[serde(default)]
     pub comment: Option<String>,
-    /// Server model. Needs the array stopped.
+    #[orca(description = "Server model. Needs the array stopped.")]
     #[arg(long)]
     #[serde(default)]
     pub sys_model: Option<String>,
-    /// IANA timezone, e.g. `America/Los_Angeles`.
+    #[orca(description = "IANA timezone, e.g. `America/Los_Angeles`.")]
     #[arg(long)]
     #[serde(default)]
     pub time_zone: Option<String>,
     #[arg(long)]
     #[serde(default)]
     pub use_ntp: Option<bool>,
-    /// Up to four NTP servers.
+    #[orca(description = "Up to four NTP servers.")]
     #[arg(long)]
     #[serde(default)]
     pub ntp_servers: Option<Vec<String>>,
-    /// Registered unraid endpoint; optional when exactly one is registered.
+    #[orca(description = "Registered unraid endpoint; optional when exactly one is registered.")]
     #[arg(long)]
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// Apply the change. Without it the call only reports what it would do.
+    #[orca(description = "Apply the change. Without it the call only reports what it would do.")]
     #[arg(long, default_value_t = false)]
     #[serde(default)]
     pub execute: bool,
@@ -211,14 +211,17 @@ pub(crate) fn identity_allowed(state: &ArrayState) -> Result<()> {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct HostSettingsSetOutput {
-    /// Dry run: the identity variables that would be sent. Executed: the result.
+    #[orca(
+        description = "Dry run: the identity variables that would be sent. Executed: the result."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<Value>,
-    /// Dry run: the time input that would be sent. Executed: the result.
+    #[orca(description = "Dry run: the time input that would be sent. Executed: the result.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<Value>,
-    /// Why execute would be refused (e.g. the array is not stopped).
+    #[orca(description = "Why execute would be refused (e.g. the array is not stopped).")]
     pub blockers: Vec<String>,
+    #[orca(description = "The change was applied by this call; false for a dry run.")]
     pub executed: bool,
 }
 
@@ -235,13 +238,12 @@ pub(crate) fn partial_apply(
     })
 }
 
-/// Change server identity and/or time settings. Dry-run unless `execute:
-/// true`; admin is required for both.
 #[orca_tool(
     domain = "unraid",
     verb = "host.settings.set",
     role = "admin",
-    execute_gated = false
+    execute_gated = false,
+    description = "Change server identity and/or time settings. Dry-run unless `execute: true`; admin is required for both."
 )]
 async fn unraid_host_settings_set(
     args: UnraidHostSettingsSetArgs,

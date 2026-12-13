@@ -58,13 +58,14 @@ impl VmUnavailableReason {
     }
 }
 
-/// Operator steps for an unavailable VM stack; the only remediation shape
-/// this module emits.
 #[orca_struct]
+#[orca(
+    description = "Operator steps for an unavailable VM stack; the only remediation shape this module emits."
+)]
 #[derive(Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VmRemediation {
-    /// True once orca can apply the fix itself; every fix here is manual.
+    #[orca(description = "True once orca can apply the fix itself; every fix here is manual.")]
     pub automatic: bool,
     pub steps: Vec<String>,
     #[serde(default)]
@@ -91,7 +92,7 @@ pub struct VmAvailability {
     pub detail: String,
     #[serde(default)]
     pub remediation: Option<VmRemediation>,
-    /// `/usr/libexec/virtiofsd` exists, so share passthrough is possible.
+    #[orca(description = "`/usr/libexec/virtiofsd` exists, so share passthrough is possible.")]
     pub virtiofsd: bool,
 }
 
@@ -339,14 +340,17 @@ pub(crate) fn require_with(api: &ApiView, proc_root: &str, run_dir: &str) -> Res
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidVmAvailabilityArgs {
-    /// Registered unraid endpoint; optional when exactly one is registered.
+    #[orca(description = "Registered unraid endpoint; optional when exactly one is registered.")]
     #[arg(long)]
     #[serde(default)]
     pub endpoint: Option<String>,
 }
 
-/// Report whether this host can run VMs, with remediation when it cannot.
-#[orca_tool(domain = "unraid", verb = "vm.availability")]
+#[orca_tool(
+    domain = "unraid",
+    verb = "vm.availability",
+    description = "Report whether this host can run VMs, with remediation when it cannot."
+)]
 async fn unraid_vm_availability(
     args: UnraidVmAvailabilityArgs,
     _ctx: &ToolCtx,

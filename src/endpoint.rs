@@ -162,18 +162,19 @@ fn entry(row: &EndpointRow) -> EndpointEntry {
 pub struct UnraidCreateArgs {
     #[arg(long)]
     pub name: String,
-    /// Unraid API key, sent as `x-api-key` and stored in the secrets domain.
-    /// Mint one with `unraid-api apikey --create --name "orca collector"`.
+    #[orca(
+        description = "Unraid API key, sent as `x-api-key` and stored in the secrets domain. Mint one with `unraid-api apikey --create --name \"orca collector\"`."
+    )]
     #[arg(long)]
     #[serde(alias = "api_key")]
     pub api_key: String,
-    /// Accept self-signed TLS certs on https routes.
+    #[orca(description = "Accept self-signed TLS certs on https routes.")]
     #[arg(long)]
     #[serde(default)]
     pub insecure: bool,
-    /// Reachable path(s), tried in order. Repeatable: `--route kind=url` or a
-    /// JSON object, e.g. `--route lan_v4=http://10.0.0.5`. Omit to reach the
-    /// API on loopback when orca runs on the Unraid host itself.
+    #[orca(
+        description = "Reachable path(s), tried in order. Repeatable: `--route kind=url` or a JSON object, e.g. `--route lan_v4=http://10.0.0.5`. Omit to reach the API on loopback when orca runs on the Unraid host itself."
+    )]
     #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
     #[serde(default)]
     pub routes: Vec<Route>,
@@ -185,9 +186,12 @@ pub struct UnraidCreateOutput {
     pub endpoint: EndpointEntry,
 }
 
-/// Register an Unraid endpoint. The API key goes to the secrets domain, never
-/// the endpoint row.
-#[orca_tool(domain = "unraid", verb = "create", role = "admin")]
+#[orca_tool(
+    domain = "unraid",
+    verb = "create",
+    role = "admin",
+    description = "Register an Unraid endpoint. The API key goes to the secrets domain, never the endpoint row."
+)]
 pub(crate) async fn unraid_create(
     args: UnraidCreateArgs,
     _ctx: &ToolCtx,
@@ -219,14 +223,15 @@ pub(crate) async fn unraid_create(
 pub struct UnraidUpdateArgs {
     #[arg(long)]
     pub name: String,
-    /// Replace the stored API key.
+    #[orca(description = "Replace the stored API key.")]
     #[arg(long)]
     #[serde(alias = "api_key")]
     pub api_key: Option<String>,
     #[arg(long)]
     pub insecure: Option<bool>,
-    /// Replace the reachable-path set. Repeatable: `--route kind=url` or a JSON
-    /// object. Omit to leave routes unchanged.
+    #[orca(
+        description = "Replace the reachable-path set. Repeatable: `--route kind=url` or a JSON object. Omit to leave routes unchanged."
+    )]
     #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
     #[serde(default)]
     pub routes: Vec<Route>,
@@ -241,8 +246,12 @@ pub struct UnraidUpdateOutput {
     pub applied: Vec<String>,
 }
 
-/// Patch an Unraid endpoint. `api_key` is written to the secrets domain.
-#[orca_tool(domain = "unraid", verb = "update", role = "admin")]
+#[orca_tool(
+    domain = "unraid",
+    verb = "update",
+    role = "admin",
+    description = "Patch an Unraid endpoint. `api_key` is written to the secrets domain."
+)]
 async fn unraid_update(args: UnraidUpdateArgs, _ctx: &ToolCtx) -> Result<UnraidUpdateOutput> {
     validate_name(&args.name)?;
     if args.api_key.as_deref().is_some_and(|k| k.trim().is_empty()) {
@@ -294,8 +303,12 @@ pub struct UnraidDeleteOutput {
     pub secret_removed: bool,
 }
 
-/// Remove an Unraid endpoint and its stored API key.
-#[orca_tool(domain = "unraid", verb = "delete", role = "admin")]
+#[orca_tool(
+    domain = "unraid",
+    verb = "delete",
+    role = "admin",
+    description = "Remove an Unraid endpoint and its stored API key."
+)]
 async fn unraid_delete(args: UnraidDeleteArgs, _ctx: &ToolCtx) -> Result<UnraidDeleteOutput> {
     validate_name(&args.name)?;
     let changed = endpoint_db::remove(&args.name)?;

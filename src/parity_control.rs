@@ -84,15 +84,17 @@ pub(crate) fn mutation_result(data: &Value, action: ParityAction) -> Result<Valu
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidParityControlArgs {
-    /// Required; `Option` only because args structs must be `Default`.
+    #[orca(
+        description = "Required. One of `start`, `start_correcting`, `pause`, `resume` or `cancel`."
+    )]
     #[arg(long, value_enum)]
     #[serde(default)]
     pub action: Option<ParityAction>,
-    /// Registered unraid endpoint; optional when exactly one is registered.
+    #[orca(description = "Registered unraid endpoint; optional when exactly one is registered.")]
     #[arg(long)]
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// Apply the change. Without it the call only reports what it would do.
+    #[orca(description = "Apply the change. Without it the call only reports what it would do.")]
     #[arg(long, default_value_t = false)]
     #[serde(default)]
     pub execute: bool,
@@ -102,20 +104,22 @@ pub struct UnraidParityControlArgs {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ParityControlOutput {
+    #[orca(description = "The parity action requested.")]
     pub action: ParityAction,
-    /// Dry run: the variables that would be sent. Executed: the mutation's
-    /// JSON result as returned by Unraid.
+    #[orca(
+        description = "Dry run: the variables that would be sent. Executed: the mutation's JSON result as returned by Unraid."
+    )]
     pub result: Value,
+    #[orca(description = "The change was applied by this call; false for a dry run.")]
     pub executed: bool,
 }
 
-/// Control a parity check. Dry-run unless `execute: true`; admin is required
-/// for both.
 #[orca_tool(
     domain = "unraid",
     verb = "parity.control",
     role = "admin",
-    execute_gated = false
+    execute_gated = false,
+    description = "Control a parity check. Dry-run unless `execute: true`; admin is required for both."
 )]
 async fn unraid_parity_control(
     args: UnraidParityControlArgs,

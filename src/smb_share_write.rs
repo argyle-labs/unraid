@@ -315,21 +315,21 @@ pub(crate) async fn reload_smbd() -> Result<()> {
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidSmbShareSetArgs {
-    /// User share name (`/mnt/user/<share>`); may contain spaces.
+    #[orca(description = "User share name (`/mnt/user/<share>`); may contain spaces.")]
     #[arg(long)]
     pub share: String,
-    /// public | secure | private.
+    #[orca(description = "public | secure | private.")]
     #[arg(long)]
     pub security: String,
-    /// Read-only users (private only).
+    #[orca(description = "Read-only users (private only).")]
     #[arg(long)]
     #[serde(default)]
     pub read_list: Vec<String>,
-    /// Users with write access (secure and private).
+    #[orca(description = "Users with write access (secure and private).")]
     #[arg(long)]
     #[serde(default)]
     pub write_list: Vec<String>,
-    /// Apply the change. Without it the call only reports what it would do.
+    #[orca(description = "Apply the change. Without it the call only reports what it would do.")]
     #[arg(long, default_value_t = false)]
     #[serde(default)]
     pub execute: bool,
@@ -339,12 +339,15 @@ pub struct UnraidSmbShareSetArgs {
 #[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SmbShareSetOutput {
+    #[orca(description = "The user share.")]
     pub share: String,
+    #[orca(description = "The SMB security mode set.")]
     pub security: String,
-    /// The access lines the live section gets.
+    #[orca(description = "The access lines the live section gets.")]
     pub access: Vec<String>,
-    /// The root side's report; empty for a dry run.
+    #[orca(description = "The root side's report; empty for a dry run.")]
     pub applied: String,
+    #[orca(description = "The change was applied by this call; false for a dry run.")]
     pub executed: bool,
 }
 
@@ -379,14 +382,13 @@ pub(crate) fn plan_in(
     Ok((req, op))
 }
 
-/// Set an SMB share's security and user lists. Dry-run unless `execute:
-/// true`; admin is required for both.
 #[orca_tool(
     domain = "unraid",
     verb = "smb.share.set",
     role = "admin",
     execute_gated = false,
-    reaches = ["privileged.apply"]
+    reaches = ["privileged.apply"],
+    description = "Set an SMB share's security and user lists. Dry-run unless `execute: true`; admin is required for both."
 )]
 async fn unraid_smb_share_set(
     args: UnraidSmbShareSetArgs,

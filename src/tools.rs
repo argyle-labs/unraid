@@ -64,27 +64,27 @@ pub(crate) fn surface_endpoint(endpoint: Option<String>) -> Result<EndpointRow> 
 
 #[orca_struct(args)]
 pub struct UnraidSchemaArgs {
-    /// Base URL of a live Unraid host (e.g. `https://tower.local`).
-    /// Required to do anything other than list embedded versions.
+    #[orca(
+        description = "Base URL of a live Unraid host (e.g. `https://tower.local`). Required to do anything other than list embedded versions."
+    )]
     #[arg(long)]
     pub from: Option<String>,
-    /// Unraid API key (`x-api-key` header). Required when `from` is set.
-    /// Generate one in the Unraid UI under Settings → Management Access →
-    /// API Keys.
+    #[orca(
+        description = "Unraid API key (`x-api-key` header). Required when `from` is set. Generate one in the Unraid UI under Settings → Management Access → API Keys."
+    )]
     #[arg(long)]
     pub api_key: Option<String>,
-    /// Accept self-signed TLS certificates (common on Unraid).
+    #[orca(description = "Accept self-signed TLS certificates (common on Unraid).")]
     #[arg(long, default_value_t = false)]
     pub insecure: bool,
-    /// When set, report drift between the live and embedded schemas
-    /// without writing the live JSON to disk. Mutually exclusive with
-    /// `dir`.
+    #[orca(
+        description = "When set, report drift between the live and embedded schemas without writing the live JSON to disk. Mutually exclusive with `dir`."
+    )]
     #[arg(long, default_value_t = false)]
     pub check_drift: bool,
-    /// Destination directory for the pulled schema. The written file is
-    /// always `<probed_version>.introspection.json`. Required when
-    /// `check_drift` is false and `from` is set. The default schemas
-    /// directory in the orca repo is `projects/plugins/unraid/schemas`.
+    #[orca(
+        description = "Destination directory for the pulled schema. The written file is always `<probed_version>.introspection.json`. Required when `check_drift` is false and `from` is set. The default schemas directory in the orca repo is `projects/plugins/unraid/schemas`."
+    )]
     #[arg(long)]
     pub dir: Option<PathBuf>,
 }
@@ -102,8 +102,9 @@ pub struct PulledSchema {
 #[derive(Debug)]
 pub struct DriftReport {
     pub probed_version: String,
-    /// Hex sha256 of the committed introspection JSON for `probed_version`,
-    /// or `None` if no embedded schema matches.
+    #[orca(
+        description = "Hex sha256 of the committed introspection JSON for `probed_version`, or `None` if no embedded schema matches."
+    )]
     pub embedded_sha256: Option<String>,
     pub live_sha256: String,
     pub identical: bool,
@@ -112,22 +113,24 @@ pub struct DriftReport {
 #[orca_struct]
 #[derive(Debug)]
 pub struct UnraidSchemaOutput {
-    /// Versions with a committed introspection JSON inside the
-    /// `unraid-generated` crate.
+    #[orca(
+        description = "Versions with a committed introspection JSON inside the `unraid-generated` crate."
+    )]
     pub embedded_versions: Vec<String>,
-    /// Present when a fresh schema was written to disk.
+    #[orca(description = "Present when a fresh schema was written to disk.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pulled: Option<PulledSchema>,
-    /// Present when `check_drift` was requested.
+    #[orca(description = "Present when `check_drift` was requested.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drift: Option<DriftReport>,
 }
 
-/// Inspect and refresh the Unraid GraphQL schemas used by `unraid::Client`.
-/// Without args: lists embedded versions. With `from` + `api_key`: probes a
-/// live host and either pulls a fresh introspection (when `dir` set) or
-/// reports drift (when `check_drift` set).
-#[orca_tool(domain = "unraid", verb = "schema", role = "admin")]
+#[orca_tool(
+    domain = "unraid",
+    verb = "schema",
+    role = "admin",
+    description = "Inspect and refresh the Unraid GraphQL schemas used by `unraid::Client`. Without args: lists embedded versions. With `from` + `api_key`: probes a live host and either pulls a fresh introspection (when `dir` set) or reports drift (when `check_drift` set)."
+)]
 async fn unraid_schema(args: UnraidSchemaArgs, _ctx: &ToolCtx) -> Result<UnraidSchemaOutput> {
     let embedded_versions = crate::generated::SCHEMAS
         .iter()
