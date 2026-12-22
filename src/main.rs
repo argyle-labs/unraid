@@ -20,19 +20,7 @@ plugin_toolkit::instrument::bootstrap!();
 
 use plugin_toolkit::plugin::Plugin;
 
-// Force-link the `unraid.` #[orca_tool] surfaces so their inventory (separate
-// modules from the facets referenced below) isn't dead-stripped at link time:
-// the hand-written `schema` and `docker.*` tools and the codegenned GraphQL
-// operation surface.
-// `as _` keeps them anonymous; `#[allow(unused_imports)]` because the reference
-// is purely for its link-time side effect.
-#[allow(unused_imports)]
-use unraid::{
-    docker_adopt as _, docker_container_delete as _, host_settings_write as _, mover as _,
-    nfs_fsid as _, parity_control as _, share_cache as _, share_placement as _,
-    smb_share_write as _, surface as _, tools as _, vm_autostart as _, vm_availability as _,
-    vm_power as _, vm_xml as _,
-};
+use unraid as _;
 
 fn main() -> plugin_toolkit::anyhow::Result<()> {
     use unraid::docker_adopt::privileged;
