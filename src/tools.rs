@@ -126,6 +126,7 @@ pub struct UnraidSchemaOutput {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf15-72da-931b-2a0646f7f9c5",
     domain = "unraid",
     verb = "schema",
     role = "admin",

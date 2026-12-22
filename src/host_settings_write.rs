@@ -239,6 +239,7 @@ pub(crate) fn partial_apply(
 }
 
 #[orca_tool(
+    id = "01a2924d-bf14-7f35-b3cb-73ea19b1a6cd",
     domain = "unraid",
     verb = "host.settings.set",
     role = "admin",

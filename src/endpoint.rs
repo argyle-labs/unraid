@@ -187,6 +187,7 @@ pub struct UnraidCreateOutput {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf1a-7968-9df5-655b4975b3e0",
     domain = "unraid",
     verb = "create",
     role = "admin",
@@ -247,6 +248,7 @@ pub struct UnraidUpdateOutput {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf1a-744d-aa2f-be14021f149c",
     domain = "unraid",
     verb = "update",
     role = "admin",
@@ -304,6 +306,7 @@ pub struct UnraidDeleteOutput {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf1a-7b64-87cd-09fcf4b34b06",
     domain = "unraid",
     verb = "delete",
     role = "admin",

@@ -115,6 +115,7 @@ pub struct ParityControlOutput {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf18-7036-89d6-448d19bc9981",
     domain = "unraid",
     verb = "parity.control",
     role = "admin",

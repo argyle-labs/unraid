@@ -98,6 +98,7 @@ pub struct VmPowerOutput {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf17-7d8a-be16-e3f8f2465f89",
     domain = "unraid",
     verb = "vm.power",
     role = "admin",

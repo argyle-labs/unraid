@@ -139,6 +139,7 @@ pub struct VmAutostartOutput {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf17-7bb7-a6f4-20cee07e9fc4",
     domain = "unraid",
     verb = "vm.autostart",
     role = "admin",

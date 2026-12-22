@@ -404,6 +404,7 @@ pub(crate) fn report_in(p: &Paths, secret: &str, show_clients: bool) -> Result<F
 pub struct UnraidNfsFsidsArgs {}
 
 #[orca_tool(
+    id = "01a2924d-bf14-7d68-acef-9c62e97d0927",
     domain = "unraid",
     verb = "nfs.fsids",
     role = "read",
@@ -773,11 +774,11 @@ mod tests {
 
     #[test]
     fn tool_is_registered_with_read_role() {
-        assert_eq!(
-            plugin_toolkit::dispatch::required_role("unraid.nfs.fsids"),
-            Some("read")
-        );
-        assert!(!plugin_toolkit::dispatch::data_mutation_names().contains(&"unraid.nfs.fsids"));
+        let tool = plugin_toolkit::tool_registry::registered_tools()
+            .iter()
+            .find(|t| t.name() == "unraid.nfs.fsids");
+        assert_eq!(tool.map(|t| t.required_role()), Some("read"));
+        assert!(!tool.is_some_and(|t| t.data_mutation()));
     }
 
     #[test]

@@ -63,11 +63,10 @@ fn main() -> plugin_toolkit::anyhow::Result<()> {
 mod tests {
     #[test]
     fn every_hand_written_tool_is_linked() {
-        let linked: Vec<&str> =
-            plugin_toolkit::inventory::iter::<plugin_toolkit::dispatch::ToolRegistration>
-                .into_iter()
-                .map(|r| r.name)
-                .collect();
+        let linked: Vec<&str> = plugin_toolkit::tool_registry::registered_tools()
+            .iter()
+            .map(|t| t.name())
+            .collect();
         for verb in [
             "create",
             "update",

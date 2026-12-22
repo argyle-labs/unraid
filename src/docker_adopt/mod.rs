@@ -1489,6 +1489,7 @@ pub fn container_status(
 }
 
 #[orca_tool(
+    id = "01a2924d-bf1b-704e-b2c8-84ef05722357",
     domain = "unraid",
     verb = "docker.status",
     description = "Per-container Unraid adoption state on this host: template, managed label, icon, autostart, docker volumes and orca ownership-label coverage, plus host-wide dangling and label-coverage counts."
@@ -1866,6 +1867,7 @@ pub fn set_icon_blockers(s: &Snapshot) -> Vec<String> {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf1b-73a9-938f-93b61dfb433b",
     domain = "unraid",
     verb = "docker.set_icon",
     role = "admin",
@@ -2119,6 +2121,7 @@ pub struct UnraidDockerAdoptArgs {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf1b-70e4-a075-0a1a1922c81a",
     domain = "unraid",
     verb = "docker.adopt",
     role = "admin",

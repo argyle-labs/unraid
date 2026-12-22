@@ -383,6 +383,7 @@ pub(crate) fn plan_in(
 }
 
 #[orca_tool(
+    id = "01a2924d-bf19-7fc6-958b-ea181bf47ccd",
     domain = "unraid",
     verb = "smb.share.set",
     role = "admin",

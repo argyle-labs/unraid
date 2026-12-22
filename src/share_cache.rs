@@ -406,6 +406,7 @@ pub(crate) fn list_in(ini: &Path, share: Option<&str>) -> Result<Vec<ShareCache>
 }
 
 #[orca_tool(
+    id = "01a2924d-bf17-7ab0-9d92-e192784d3012",
     domain = "unraid",
     verb = "share.cache",
     description = "Report each share's cache mode, pool and floor."

@@ -490,6 +490,7 @@ pub struct UnraidShareDetailArgs {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf16-7138-8644-7369e3b414b3",
     domain = "unraid",
     verb = "share.detail",
     description = "A share's primary and secondary storage, mover action, and the bytes it holds on each pool and on the array."
@@ -709,6 +710,7 @@ fn plan_in(host: &Host, args: &UnraidShareUpdateArgs, mover_active: bool) -> Res
 }
 
 #[orca_tool(
+    id = "01a2924d-bf16-7428-bd15-e4ed932fa205",
     domain = "unraid",
     verb = "share.update",
     role = "admin",
