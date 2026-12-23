@@ -1226,25 +1226,34 @@ fn names_are_validated() {
 
 #[test]
 fn tools_are_registered_with_their_own_execute_opt_in() {
-    use plugin_toolkit::dispatch as registry;
-    let names = registry::names();
+    use plugin_toolkit::tool_registry::{INVENTORY_DISPATCHER, registered_tools};
+    let tool = |n: &str| registered_tools().iter().find(|t| t.name() == n);
     for n in [
         "unraid.docker.status",
         "unraid.docker.set_icon",
         "unraid.docker.adopt",
     ] {
-        assert!(names.contains(&n), "{n} not registered");
+        assert!(tool(n).is_some(), "{n} not registered");
     }
-    assert_eq!(registry::required_role("unraid.docker.status"), Some("any"));
-    let gated = registry::execute_gated_names();
-    let defs = registry::mcp_definitions();
+    assert_eq!(
+        tool("unraid.docker.status").map(|t| t.required_role()),
+        Some("any")
+    );
+    let defs: Vec<plugin_toolkit::abi::ToolDef> = plugin_toolkit::serde_json::from_str(
+        &plugin_toolkit::tool_manifest::manifest_for(&INVENTORY_DISPATCHER, "unraid.").unwrap(),
+    )
+    .unwrap();
     for n in ["unraid.docker.set_icon", "unraid.docker.adopt"] {
-        assert_eq!(registry::required_role(n), Some("admin"));
-        assert!(!gated.contains(&n), "{n} must own its execute flag");
-        let def = defs.iter().find(|d| d["name"] == n).unwrap();
+        let t = tool(n).unwrap();
+        assert_eq!(t.required_role(), "admin");
+        assert!(!t.execute_gated(), "{n} must own its execute flag");
+        let def = defs.iter().find(|d| d.name == n).unwrap();
         assert!(
-            def["inputSchema"]["properties"]["execute"].is_object(),
-            "{def}"
+            def.input_schema
+                .get("properties")
+                .and_then(|p| p.get("execute"))
+                .is_some_and(|e| e.is_object()),
+            "{n}"
         );
     }
 }

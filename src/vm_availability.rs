@@ -347,6 +347,7 @@ pub struct UnraidVmAvailabilityArgs {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf19-7c56-a3af-e13527a3ab8e",
     domain = "unraid",
     verb = "vm.availability",
     description = "Report whether this host can run VMs, with remediation when it cannot."

@@ -76,6 +76,7 @@ pub(crate) fn status() -> Result<MoverStatus> {
 pub struct UnraidMoverStatusArgs {}
 
 #[orca_tool(
+    id = "01a2924d-bf16-7b53-9dbc-efdb4580565d",
     domain = "unraid",
     verb = "mover.status",
     description = "Whether the mover is running."
@@ -106,6 +107,7 @@ pub struct MoverRunOutput {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf16-7a74-b370-51b61431c998",
     domain = "unraid",
     verb = "mover.run",
     role = "admin",

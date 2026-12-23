@@ -240,6 +240,7 @@ pub(crate) fn read_redacted_as_root(name: &str) -> Result<String> {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf18-7cf9-96e8-1942e8cedc78",
     domain = "unraid",
     verb = "vm.xml",
     role = "admin",

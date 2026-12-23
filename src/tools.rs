@@ -126,6 +126,7 @@ pub struct UnraidSchemaOutput {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf15-72da-931b-2a0646f7f9c5",
     domain = "unraid",
     verb = "schema",
     role = "admin",
@@ -188,27 +189,15 @@ async fn unraid_schema(args: UnraidSchemaArgs, _ctx: &ToolCtx) -> Result<UnraidS
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plugin_toolkit::contract::config::{Config as OrcaConfig, Model};
+    use plugin_toolkit::contract::config::Config as OrcaConfig;
     use plugin_toolkit::prelude::{ToolCtx, json};
-    use std::path::PathBuf;
+    use std::path::Path;
     use std::sync::Arc;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn empty_ctx() -> ToolCtx {
-        ToolCtx::new(Arc::new(OrcaConfig {
-            anthropic_api_key: None,
-            lmstudio_url: String::new(),
-            ollama_url: String::new(),
-            default_model: Model::LMStudio {
-                id: String::new(),
-                url: String::new(),
-            },
-            app_dir: PathBuf::from("/tmp"),
-            memory_root: PathBuf::from("/tmp"),
-            db_path: PathBuf::from("/tmp/orca-unraid-schema-test.db"),
-            ports: Default::default(),
-        }))
+        ToolCtx::new(Arc::new(OrcaConfig::under(Path::new("/tmp"))))
     }
 
     #[tokio::test]

@@ -27,6 +27,7 @@ pub struct UnraidDockerContainerDeleteArgs {
 }
 
 #[orca_tool(
+    id = "01a2924d-bf19-775c-9a5f-b34fe5163a17",
     domain = "unraid",
     verb = "docker.container.delete",
     role = "admin",

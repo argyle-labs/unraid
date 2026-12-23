@@ -16,21 +16,9 @@ pub fn require_admin(tool: &str, caller: Option<&CallerIdentity>) -> Result<()> 
 /// A `ToolCtx` carrying a caller with `role`, or none, for verb tests.
 #[cfg(test)]
 pub(crate) fn test_ctx(role: Option<&str>) -> ToolCtx {
-    use plugin_toolkit::contract::config::{Config, Model};
+    use plugin_toolkit::contract::config::Config;
     use std::sync::Arc;
-    let mut ctx = ToolCtx::new(Arc::new(Config {
-        anthropic_api_key: None,
-        lmstudio_url: String::new(),
-        ollama_url: String::new(),
-        default_model: Model::LMStudio {
-            id: String::new(),
-            url: String::new(),
-        },
-        app_dir: std::path::PathBuf::from("/tmp"),
-        memory_root: std::path::PathBuf::from("/tmp"),
-        db_path: std::path::PathBuf::from("/tmp/orca-unraid-authz-test.db"),
-        ports: Default::default(),
-    }));
+    let mut ctx = ToolCtx::new(Arc::new(Config::under(std::path::Path::new("/tmp"))));
     ctx.set_caller(role.map(|r| CallerIdentity {
         user_id: "1".into(),
         username: "u".into(),
