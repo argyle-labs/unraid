@@ -2,7 +2,7 @@
 
 use plugin_toolkit::abi::{DbOp, DbReply, DbRow, DbValue, SecretOp, SecretReply};
 use plugin_toolkit::capsink::with_cap_sink;
-use plugin_toolkit::contract::config::{Config as OrcaConfig, Model};
+use plugin_toolkit::contract::config::Config as OrcaConfig;
 use plugin_toolkit::prelude::ToolCtx;
 use plugin_toolkit::serde_json;
 use std::cell::RefCell;
@@ -166,19 +166,7 @@ pub(crate) fn rt() -> tokio::runtime::Runtime {
 }
 
 pub(crate) fn ctx() -> ToolCtx {
-    ToolCtx::new(Arc::new(OrcaConfig {
-        anthropic_api_key: None,
-        lmstudio_url: String::new(),
-        ollama_url: String::new(),
-        default_model: Model::LMStudio {
-            id: String::new(),
-            url: String::new(),
-        },
-        app_dir: PathBuf::from("/tmp"),
-        memory_root: PathBuf::from("/tmp"),
-        db_path: PathBuf::from("/tmp/orca-unraid-endpoint-test.db"),
-        ports: Default::default(),
-    }))
+    ToolCtx::new(Arc::new(OrcaConfig::under(Path::new("/tmp"))))
 }
 
 #[cfg(test)]
