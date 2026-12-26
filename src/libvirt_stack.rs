@@ -33,7 +33,7 @@ pub(crate) enum LibvirtStack {
 pub(crate) fn probe(proc_root: &str, run_dir: &str) -> LibvirtStack {
     let mounted = read_mounts(&format!("{proc_root}/mounts"))
         .iter()
-        .any(|m| m.target == "/etc/libvirt");
+        .any(|m| m.mountpoint == "/etc/libvirt");
     if !mounted {
         return LibvirtStack::ImageNotMounted;
     }

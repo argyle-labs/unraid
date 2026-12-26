@@ -43,7 +43,7 @@ struct Resolved {
 fn mount_source(mountpoint: &str) -> Option<(String, String)> {
     crate::procfs::read_mounts(MOUNTS)
         .into_iter()
-        .find(|m| m.target == mountpoint)
+        .find(|m| m.mountpoint == mountpoint)
         .map(|m| (m.source, m.fstype))
 }
 
@@ -71,7 +71,7 @@ fn resolve_config_dir() -> Result<Resolved, String> {
     }
 
     for m in crate::procfs::read_mounts(MOUNTS) {
-        let cand = Path::new(&m.target).join("config");
+        let cand = Path::new(&m.mountpoint).join("config");
         if cand.join("ident.cfg").is_file() || cand.join("super.dat").is_file() {
             return Ok(Resolved {
                 note: format!(
@@ -79,7 +79,7 @@ fn resolve_config_dir() -> Result<Resolved, String> {
                     cand.display(),
                     m.source,
                     m.fstype,
-                    m.target
+                    m.mountpoint
                 ),
                 dir: cand,
             });
