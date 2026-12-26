@@ -63,7 +63,7 @@ async fn live_read_sweep() {
     let key = std::env::var("UNRAID_TEST_KEY").expect("UNRAID_TEST_KEY");
     let insecure = std::env::var("UNRAID_TEST_INSECURE").is_ok();
     // Best-effort: a provider may already be installed process-wide.
-    if rustls::crypto::ring::default_provider()
+    if rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .is_err()
     {
