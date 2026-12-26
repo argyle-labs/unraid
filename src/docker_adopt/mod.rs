@@ -1875,7 +1875,7 @@ pub fn set_icon_blockers(s: &Snapshot) -> Vec<String> {
     reaches = ["privileged.apply"],
     description = "Point a dockerMan-managed container's template at an argyle-labs repo icon, give it orca's ownership labels and convert its anonymous volumes to labeled ones, rebuild it (keeping its running/stopped state and autostart) and refresh both icon caches. Refuses unless the patched template reproduces the live container; changes nothing when it already has all of that."
 )]
-async fn unraid_docker_set_icon(
+pub(crate) async fn unraid_docker_set_icon(
     args: UnraidDockerSetIconArgs,
     ctx: &ToolCtx,
 ) -> Result<DockerChange> {
@@ -1883,7 +1883,7 @@ async fn unraid_docker_set_icon(
     validate_name("container name", &args.name)?;
     validate_name("repo", &args.repo)?;
     let base = icon_base(args.icon_base.clone())?;
-    let admin = authorize_execute(TOOL, ctx.caller().as_ref());
+    let admin = authorize_execute(TOOL, ctx.relay_caller().as_ref());
     let is_admin = admin.is_ok();
     if args.execute {
         admin?;
@@ -2129,14 +2129,17 @@ pub struct UnraidDockerAdoptArgs {
     reaches = ["privileged.apply"],
     description = "Recreate a docker-run or compose container as an Unraid dockerMan container: write `my-<name>.xml`, prove dockerMan's rendered command reproduces the live container, rebuild through `rebuild_container`, then remove only what the container itself left behind. Refuses on any unexplained difference."
 )]
-async fn unraid_docker_adopt(args: UnraidDockerAdoptArgs, ctx: &ToolCtx) -> Result<DockerChange> {
+pub(crate) async fn unraid_docker_adopt(
+    args: UnraidDockerAdoptArgs,
+    ctx: &ToolCtx,
+) -> Result<DockerChange> {
     const TOOL: &str = "unraid.docker.adopt";
     validate_name("container name", &args.name)?;
     if let Some(r) = &args.repo {
         validate_name("repo", r)?;
     }
     let base = icon_base(args.icon_base.clone())?;
-    let admin = authorize_execute(TOOL, ctx.caller().as_ref());
+    let admin = authorize_execute(TOOL, ctx.relay_caller().as_ref());
     let is_admin = admin.is_ok();
     if args.execute {
         admin?;

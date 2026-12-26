@@ -12,7 +12,6 @@
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{Map, Value, json};
 
-use crate::authz::require_admin;
 use crate::generated::v7_3_1::array_status::ArrayState;
 use crate::tools::surface_client;
 
@@ -246,11 +245,11 @@ pub(crate) fn partial_apply(
     execute_gated = false,
     description = "Change server identity and/or time settings. Dry-run unless `execute: true`; admin is required for both."
 )]
-async fn unraid_host_settings_set(
+pub(crate) async fn unraid_host_settings_set(
     args: UnraidHostSettingsSetArgs,
     ctx: &ToolCtx,
 ) -> Result<HostSettingsSetOutput> {
-    require_admin("unraid.host.settings.set", ctx.caller().as_ref())?;
+    require_admin("unraid.host.settings.set", ctx)?;
     let p = plan(&args)?;
     let client = surface_client(args.endpoint, None, None, None).await?;
     let mut blockers = Vec::new();

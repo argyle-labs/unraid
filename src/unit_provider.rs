@@ -12,7 +12,6 @@ use plugin_toolkit::serde::{Deserialize, Serialize};
 use plugin_toolkit::serde_json::{self, Value, json};
 
 use crate::Client;
-use crate::authz::require_admin;
 use crate::endpoint::{EndpointRow, endpoint_db};
 use crate::generated::v7_3_1::docker_containers::DockerContainersDockerContainers as Container;
 
@@ -984,14 +983,20 @@ impl UnraidUnitProvider {
     }
 
     async fn update(&self, args: UpdateArgs) -> Result<VerbOutcome> {
-        require_admin("unraid container update", args.caller.as_ref())?;
+        plugin_toolkit::authz::require_caller_admin(
+            "unraid container update",
+            args.caller.as_ref(),
+        )?;
         let endpoint = endpoint_of(&args.id)?.to_string();
         let client = client_for(&endpoint).await?;
         update_with(&client, &endpoint, &endpoint_protected(&endpoint)?, args).await
     }
 
     async fn delete(&self, args: DeleteArgs) -> Result<VerbOutcome> {
-        require_admin("unraid container delete", args.caller.as_ref())?;
+        plugin_toolkit::authz::require_caller_admin(
+            "unraid container delete",
+            args.caller.as_ref(),
+        )?;
         let endpoint = endpoint_of(&args.id)?.to_string();
         let client = client_for(&endpoint).await?;
         delete_with(&client, &endpoint, &endpoint_protected(&endpoint)?, args).await

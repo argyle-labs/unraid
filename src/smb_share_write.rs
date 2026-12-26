@@ -19,7 +19,6 @@ use std::path::Path;
 
 use plugin_toolkit::prelude::*;
 
-use crate::authz::require_admin;
 use crate::docker_adopt::host;
 use crate::docker_adopt::privileged::{self, PrivilegedOp};
 use crate::docker_adopt::safefs;
@@ -391,11 +390,11 @@ pub(crate) fn plan_in(
     reaches = ["privileged.apply"],
     description = "Set an SMB share's security and user lists. Dry-run unless `execute: true`; admin is required for both."
 )]
-async fn unraid_smb_share_set(
+pub(crate) async fn unraid_smb_share_set(
     args: UnraidSmbShareSetArgs,
     ctx: &ToolCtx,
 ) -> Result<SmbShareSetOutput> {
-    require_admin("unraid.smb.share.set", ctx.caller().as_ref())?;
+    require_admin("unraid.smb.share.set", ctx)?;
     let (req, op) = plan_in(Path::new(SHARES_CONF), &args)?;
     let applied = if args.execute {
         let runner =

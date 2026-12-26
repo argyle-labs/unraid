@@ -11,7 +11,6 @@ use std::future::Future;
 
 use plugin_toolkit::prelude::*;
 
-use crate::authz::require_admin;
 use crate::docker_adopt::host;
 use crate::docker_adopt::privileged::{self, PrivilegedOp};
 
@@ -147,11 +146,11 @@ pub struct VmAutostartOutput {
     reaches = ["privileged.apply"],
     description = "Set a VM's autostart flag on this machine (local virsh). Dry-run unless `execute: true`; admin is required for both."
 )]
-async fn unraid_vm_autostart(
+pub(crate) async fn unraid_vm_autostart(
     args: UnraidVmAutostartArgs,
     ctx: &ToolCtx,
 ) -> Result<VmAutostartOutput> {
-    require_admin("unraid.vm.autostart", ctx.caller().as_ref())?;
+    require_admin("unraid.vm.autostart", ctx)?;
     crate::vm_availability::require().await?;
     let change = plan(&run_virsh, &args.vm, args.enabled).await?;
     if args.execute && change != Change::NoOp {

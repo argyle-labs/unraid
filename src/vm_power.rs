@@ -8,7 +8,6 @@
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{Value, json};
 
-use crate::authz::require_admin;
 use crate::tools::surface_client;
 
 /// Actions and the `VmMutations` field each one calls.
@@ -105,8 +104,11 @@ pub struct VmPowerOutput {
     execute_gated = false,
     description = "Change a VM's power state. Dry-run unless `execute: true`; admin is required for both."
 )]
-async fn unraid_vm_power(args: UnraidVmPowerArgs, ctx: &ToolCtx) -> Result<VmPowerOutput> {
-    require_admin("unraid.vm.power", ctx.caller().as_ref())?;
+pub(crate) async fn unraid_vm_power(
+    args: UnraidVmPowerArgs,
+    ctx: &ToolCtx,
+) -> Result<VmPowerOutput> {
+    require_admin("unraid.vm.power", ctx)?;
     let field = mutation_field(&args.action)?;
     let client = surface_client(args.endpoint, None, None, None).await?;
     let domains: Vec<(String, Option<String>)> = client
