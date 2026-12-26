@@ -10,7 +10,9 @@
 use plugin_toolkit::contract::diagnostics::{Finding, Severity};
 
 use crate::checks::finding;
-use crate::procfs::{MountEntry, read_mounts};
+use plugin_toolkit::storage::MountEntry;
+
+use crate::procfs::read_mounts;
 
 fn is_smb(m: &MountEntry) -> bool {
     m.fstype == "cifs" || m.fstype == "smb3"
@@ -18,14 +20,18 @@ fn is_smb(m: &MountEntry) -> bool {
 
 fn is_smb3(m: &MountEntry) -> bool {
     m.fstype == "smb3"
-        || m.opts
-            .split(',')
+        || m.options
+            .iter()
             .any(|o| o.strip_prefix("vers=").is_some_and(|v| v.starts_with('3')))
+}
+
+fn has_opt(m: &MountEntry, opt: &str) -> bool {
+    m.options.iter().any(|o| o == opt)
 }
 
 /// Whether reserved characters survive on this mount.
 pub(crate) fn maps_reserved_chars(m: &MountEntry) -> bool {
-    m.has_opt("mapposix") || m.has_opt("mapchars") || (m.has_opt("posix") && is_smb3(m))
+    has_opt(m, "mapposix") || has_opt(m, "mapchars") || (has_opt(m, "posix") && is_smb3(m))
 }
 
 pub(crate) fn check(mounts_path: &str) -> Vec<Finding> {
@@ -40,7 +46,7 @@ pub(crate) fn check(mounts_path: &str) -> Vec<Finding> {
         mounts.iter().partition(|m| maps_reserved_chars(m));
     let list = |v: &[&MountEntry]| {
         v.iter()
-            .map(|m| format!("{} on {}", m.source, m.target))
+            .map(|m| format!("{} on {}", m.source, m.mountpoint))
             .collect::<Vec<_>>()
             .join("; ")
     };
@@ -78,8 +84,8 @@ pub(crate) fn check(mounts_path: &str) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::procfs::parse_mounts;
     use crate::test_support::FakeRoot;
+    use plugin_toolkit::storage::mount_table::parse_linux_proc_mounts;
 
     const MOUNTS: &str = "\
 /dev/md1p1 /mnt/disk1 xfs rw,noatime 0 0
@@ -91,9 +97,9 @@ mod tests {
 ";
 
     fn by_target(t: &str) -> MountEntry {
-        parse_mounts(MOUNTS)
+        parse_linux_proc_mounts(MOUNTS)
             .into_iter()
-            .find(|m| m.target == t)
+            .find(|m| m.mountpoint == t)
             .unwrap()
     }
 
