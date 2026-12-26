@@ -145,10 +145,10 @@ pub struct LocationUsage {
 fn read_disks(host: &Host) -> Result<(Vec<String>, Vec<String>)> {
     let read =
         |p: &Path| std::fs::read_to_string(p).map_err(|e| anyhow!("read {}: {e}", p.display()));
-    let mounts = crate::procfs::parse_mounts(&read(host.mounts)?);
+    let mounts = plugin_toolkit::storage::mount_table::parse_linux_proc_mounts(&read(host.mounts)?);
     let mounted = |name: &str| {
         let at = host.mnt.join(name);
-        mounts.iter().any(|m| Path::new(&m.target) == at)
+        mounts.iter().any(|m| Path::new(&m.mountpoint) == at)
     };
     let (mut array, mut pools) = (Vec::new(), Vec::new());
     for (name, kv) in share_cache::parse_ini(&read(host.disks_ini)?)
