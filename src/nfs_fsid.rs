@@ -233,20 +233,8 @@ pub(crate) fn install_secret_in(
     Ok(value)
 }
 
-/// Rank over read < user < admin < super-admin; unknown roles rank lowest.
-fn role_rank(role: &str) -> u8 {
-    match role {
-        "read" => 1,
-        "user" => 2,
-        "admin" => 3,
-        "super-admin" => 4,
-        _ => 0,
-    }
-}
-
 pub(crate) fn shows_clients(ctx: &ToolCtx) -> bool {
-    ctx.caller()
-        .is_some_and(|c| role_rank(&c.role) >= role_rank("user"))
+    ctx.relay_caller().is_some_and(|c| c.satisfies("user"))
 }
 
 /// An `rmtab` line, `client:path:0xcount`, split from the right so an IPv6
@@ -802,6 +790,7 @@ mod tests {
         assert!(shows_clients(&ctx(Some("user"))));
         assert!(shows_clients(&ctx(Some("admin"))));
         assert!(shows_clients(&ctx(Some("super-admin"))));
-        assert!(!shows_clients(&ctx(Some("member"))));
+        assert!(shows_clients(&ctx(Some("member"))));
+        assert!(!shows_clients(&crate::authz::relayed_host_admin_ctx()));
     }
 }

@@ -30,7 +30,6 @@ use std::time::{Duration, Instant};
 
 use plugin_toolkit::prelude::*;
 
-use crate::authz::require_admin;
 use crate::docker_adopt::privileged::{self, PrivilegedOp};
 use crate::share_cache::{self, SHARES_INI, ShareCacheRequest};
 use crate::smb_share_write::validate_share_name;
@@ -718,11 +717,11 @@ fn plan_in(host: &Host, args: &UnraidShareUpdateArgs, mover_active: bool) -> Res
     reaches = ["privileged.apply"],
     description = "Set a share's primary storage, secondary storage and mover action, live through emhttp. Refused with a plan when files would be left behind."
 )]
-async fn unraid_share_update(
+pub(crate) async fn unraid_share_update(
     args: UnraidShareUpdateArgs,
     ctx: &ToolCtx,
 ) -> Result<ShareUpdateOutput> {
-    require_admin("unraid.share.update", ctx.caller().as_ref())?;
+    require_admin("unraid.share.update", ctx)?;
     let a = args.clone();
     let p = off_reactor(&args.share, move || {
         plan_in(&live(), &a, crate::mover::status()?.active)

@@ -11,7 +11,6 @@ use std::path::Path;
 
 use plugin_toolkit::prelude::*;
 
-use crate::authz::require_admin;
 use crate::docker_adopt::privileged::{self, PrivilegedOp};
 use crate::share_cache::{self, EMHTTPD_SOCKET, VAR_INI};
 
@@ -115,8 +114,11 @@ pub struct MoverRunOutput {
     reaches = ["privileged.apply"],
     description = "Start the mover. Poll `unraid.mover.status` until `active` is false."
 )]
-async fn unraid_mover_run(args: UnraidMoverRunArgs, ctx: &ToolCtx) -> Result<MoverRunOutput> {
-    require_admin("unraid.mover.run", ctx.caller().as_ref())?;
+pub(crate) async fn unraid_mover_run(
+    args: UnraidMoverRunArgs,
+    ctx: &ToolCtx,
+) -> Result<MoverRunOutput> {
+    require_admin("unraid.mover.run", ctx)?;
     let already_active = status()?.active;
     let execute = !args.dry_run && !already_active;
     let applied = if execute {

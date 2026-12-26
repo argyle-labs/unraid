@@ -11,7 +11,6 @@ use plugin_toolkit::clap;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{Value, json};
 
-use crate::authz::require_admin;
 use crate::tools::surface_client;
 
 #[derive(
@@ -122,11 +121,11 @@ pub struct ParityControlOutput {
     execute_gated = false,
     description = "Control a parity check. Dry-run unless `execute: true`; admin is required for both."
 )]
-async fn unraid_parity_control(
+pub(crate) async fn unraid_parity_control(
     args: UnraidParityControlArgs,
     ctx: &ToolCtx,
 ) -> Result<ParityControlOutput> {
-    require_admin("unraid.parity.control", ctx.caller().as_ref())?;
+    require_admin("unraid.parity.control", ctx)?;
     let action = args.action.ok_or_else(|| {
         anyhow!("`action` is required: start, start_correcting, pause, resume or cancel")
     })?;

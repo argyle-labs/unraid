@@ -1,7 +1,6 @@
 use plugin_toolkit::prelude::*;
 
 use crate::Client;
-use crate::authz::require_admin;
 use crate::endpoint;
 use crate::tools::surface_endpoint;
 use crate::unit_provider::{ContainerDeleteOutput, container_delete_with, endpoint_protected};
@@ -34,11 +33,11 @@ pub struct UnraidDockerContainerDeleteArgs {
     execute_gated = false,
     description = "Delete an Unraid-managed container. Refuses a running or protected container unless `force`, which stops it first. `dryRun: true` runs the same checks and only reports; admin is required for both."
 )]
-async fn unraid_docker_container_delete(
+pub(crate) async fn unraid_docker_container_delete(
     args: UnraidDockerContainerDeleteArgs,
     ctx: &ToolCtx,
 ) -> Result<ContainerDeleteOutput> {
-    require_admin("unraid.docker.container.delete", ctx.caller().as_ref())?;
+    require_admin("unraid.docker.container.delete", ctx)?;
     let row = surface_endpoint(args.endpoint)?;
     let protected = endpoint_protected(&row.name)?;
     let client = Client::new(endpoint::resolve_config(&row).await?);
