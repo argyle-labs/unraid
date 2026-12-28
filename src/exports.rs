@@ -20,7 +20,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use plugin_toolkit::prelude::{Result, anyhow, bail};
-use plugin_toolkit::storage::{Capability, ExportEntry, StorageBackend, StorageError, StorageKind};
+use plugin_toolkit::storage::{
+    Capability, ExportEntry, Share, ShareAccess, ShareHealth, ShareKind, StorageBackend,
+    StorageError, StorageKind,
+};
 
 use crate::share_cache::{self, EMHTTPD_SOCKET, SHARES_INI, VAR_INI};
 
@@ -230,6 +233,27 @@ impl UnraidExports {
             return Err(bad("fsid", f));
         }
         Ok(())
+    }
+}
+
+fn share_of(entry: ExportEntry) -> Share {
+    let has = |o: &str| entry.options.iter().any(|x| x == o);
+    let access = match (has("rw"), has("ro")) {
+        (true, false) => ShareAccess::ReadWrite,
+        (false, _) => ShareAccess::ReadOnly,
+        (true, true) => ShareAccess::Unknown,
+    };
+    Share {
+        id: entry.path.clone(),
+        source: entry.path.clone(),
+        target: None,
+        fstype: "nfs".to_string(),
+        mounted: false,
+        kind: ShareKind::Export,
+        path: Some(entry.path),
+        members: entry.allowed_clients,
+        access,
+        health: ShareHealth::Unknown,
     }
 }
 
@@ -668,10 +692,14 @@ impl StorageBackend for UnraidExports {
         StorageKind::NetworkShare
     }
 
-    /// Exports only. Unraid is the *server* here: it publishes shares, it does
-    /// not mount them, so no mount/unmount/usage capability is advertised.
+    /// Unraid is the *server* here: it publishes shares, it does not mount
+    /// them, so no mount/unmount/usage capability is advertised.
     fn capabilities(&self) -> Vec<Capability> {
-        vec![Capability::Exports, Capability::ExportWrite]
+        vec![
+            Capability::List,
+            Capability::Exports,
+            Capability::ExportWrite,
+        ]
     }
 
     fn endpoint(&self) -> String {
@@ -692,6 +720,10 @@ impl StorageBackend for UnraidExports {
     /// for a read, and the two can legitimately differ until `exportfs -ra`.
     async fn list_exports(&self) -> Result<Vec<ExportEntry>, StorageError> {
         read_live()
+    }
+
+    async fn list_shares(&self) -> Result<Vec<Share>, StorageError> {
+        Ok(read_live()?.into_iter().map(share_of).collect())
     }
 
     async fn upsert_export(&self, entry: &ExportEntry) -> Result<ExportEntry, StorageError> {
@@ -759,6 +791,25 @@ mod tests {
             e.options
         );
         assert!(e.options.contains(&"async".to_string()));
+    }
+
+    #[test]
+    fn an_export_lists_as_a_share_granted_to_its_clients() {
+        let share = |line: &str| share_of(UnraidExports::entry_from_exports(line).unwrap());
+        let s = share(r#""/mnt/user/backups" -fsid=106 10.0.0.0/24(rw,async) 100.64.0.0/10(rw)"#);
+        assert_eq!(s.kind, ShareKind::Export);
+        assert_eq!(s.path.as_deref(), Some("/mnt/user/backups"));
+        assert_eq!(s.members, vec!["10.0.0.0/24", "100.64.0.0/10"]);
+        assert_eq!(s.access, ShareAccess::ReadWrite);
+        assert_eq!(s.health, ShareHealth::Unknown);
+        assert_eq!(
+            share(r#""/mnt/user/iso" 10.0.0.1(async)"#).access,
+            ShareAccess::ReadOnly
+        );
+        assert_eq!(
+            share(r#""/mnt/user/iso" 10.0.0.1(rw) 10.0.0.2(ro)"#).access,
+            ShareAccess::Unknown
+        );
     }
 
     #[test]

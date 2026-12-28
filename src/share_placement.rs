@@ -37,7 +37,7 @@ use crate::smb_share_write::validate_share_name;
 /// emhttp's per-disk state: `type="Data"` for array disks, `"Cache"` for pools.
 const DISKS_INI: &str = "/var/local/emhttp/disks.ini";
 const MNT: &str = "/mnt";
-const MOUNTS: &str = "/proc/mounts";
+const MOUNTS: &str = crate::procfs::MOUNTINFO;
 pub const ARRAY: &str = "array";
 pub const NONE: &str = "none";
 const TO_SECONDARY: &str = "primaryToSecondary";
@@ -142,7 +142,7 @@ pub struct LocationUsage {
 fn read_disks(host: &Host) -> Result<(Vec<String>, Vec<String>)> {
     let read =
         |p: &Path| std::fs::read_to_string(p).map_err(|e| anyhow!("read {}: {e}", p.display()));
-    let mounts = plugin_toolkit::storage::mount_table::parse_linux_proc_mounts(&read(host.mounts)?);
+    let mounts = plugin_toolkit::storage::mount_table::parse_linux_mountinfo(&read(host.mounts)?);
     let mounted = |name: &str| {
         let at = host.mnt.join(name);
         mounts.iter().any(|m| Path::new(&m.mountpoint) == at)
@@ -782,7 +782,7 @@ cachePool2=\"\"
         let m = mnt.display();
         f.write("shares.ini", SHARES)
             .write("disks.ini", DISKS)
-            .write(
+            .write_mounts(
                 "mounts",
                 &format!(
                     "/dev/md1p1 {m}/disk1 xfs rw 0 0\n/dev/md2p1 {m}/disk2 xfs rw 0 0\n\
@@ -901,7 +901,7 @@ cachePool2=\"\"
     #[test]
     fn a_stopped_array_is_reported_rather_than_an_unknown_pool() {
         let f = fake();
-        f.write("mounts", "");
+        f.write_mounts("mounts", "");
         let e = with_host(&f, |h| plan_in(h, &update("cache", NONE, NONE), false)).unwrap_err();
         assert!(e.to_string().contains("array is not started"), "{e}");
     }

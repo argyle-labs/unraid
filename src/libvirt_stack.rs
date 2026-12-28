@@ -31,7 +31,7 @@ pub(crate) enum LibvirtStack {
 }
 
 pub(crate) fn probe(proc_root: &str, run_dir: &str) -> LibvirtStack {
-    let mounted = read_mounts(&format!("{proc_root}/mounts"))
+    let mounted = read_mounts(&format!("{proc_root}/self/mountinfo"))
         .iter()
         .any(|m| m.mountpoint == "/etc/libvirt");
     if !mounted {
@@ -88,7 +88,7 @@ mod tests {
 
     fn fake(mounts: &str, pid: Option<&str>) -> FakeRoot {
         let r = FakeRoot::new("libvirt");
-        r.write("mounts", mounts).mkdir("run");
+        r.write_mounts("self/mountinfo", mounts).mkdir("run");
         if let Some(p) = pid {
             r.write("run/libvirtd.pid", p);
         }
@@ -132,7 +132,7 @@ mod tests {
         let r = fake("", None);
         let rd = format!("{}/run", r.str());
         assert!(check(r.str(), &rd).is_empty());
-        r.write("mounts", MOUNTED);
+        r.write_mounts("self/mountinfo", MOUNTED);
         let w = &check(r.str(), &rd)[0];
         assert_eq!(w.severity, Severity::Warn);
         assert!(w.detail.contains("Enable VMs = No") && !w.detail.contains("rc.libvirt"));

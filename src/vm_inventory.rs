@@ -107,7 +107,7 @@ mod tests {
 
     fn fake(mounts: &str) -> FakeRoot {
         let r = FakeRoot::new("qemu");
-        r.write("mounts", mounts)
+        r.write_mounts("self/mountinfo", mounts)
             .mkdir("run")
             .mkdir("qemu/autostart")
             .mkdir("qemu/networks");
