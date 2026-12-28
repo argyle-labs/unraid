@@ -62,7 +62,7 @@ impl VmUnavailableReason {
 #[orca(
     description = "Operator steps for an unavailable VM stack; the only remediation shape this module emits."
 )]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VmRemediation {
     #[orca(description = "True once orca can apply the fix itself; every fix here is manual.")]
