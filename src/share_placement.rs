@@ -783,7 +783,7 @@ cachePool2=\"\"
         f.write("shares.ini", SHARES)
             .write("disks.ini", DISKS)
             .write(
-                "mounts",
+                "self/mountinfo",
                 &format!(
                     "1 1 0:0 / {m}/disk1 rw - xfs /dev/md1p1\n1 1 0:0 / {m}/disk2 rw - xfs /dev/md2p1\n\
                      1 1 0:0 / {m}/cache rw - btrfs /dev/sdb1\n1 1 0:0 / {m}/nvme rw - xfs /dev/nvme0n1p1\n"
