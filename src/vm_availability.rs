@@ -62,7 +62,7 @@ impl VmUnavailableReason {
 #[orca(
     description = "Operator steps for an unavailable VM stack; the only remediation shape this module emits."
 )]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VmRemediation {
     #[orca(description = "True once orca can apply the fix itself; every fix here is manual.")]
@@ -83,7 +83,7 @@ impl VmRemediation {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VmAvailability {
     pub available: bool,
@@ -392,7 +392,7 @@ pub(crate) mod tests {
     fn fake(cpuinfo: &str, mounts: &str) -> FakeRoot {
         let r = FakeRoot::new("vmavail");
         r.write("cpuinfo", cpuinfo)
-            .write("mounts", mounts)
+            .write_mounts("self/mountinfo", mounts)
             .mkdir("run");
         r
     }
@@ -518,7 +518,7 @@ pub(crate) mod tests {
     #[test]
     fn unreadable_cpuinfo_does_not_claim_unsupported() {
         let r = FakeRoot::new("vmavail");
-        r.write("mounts", "").mkdir("run");
+        r.write_mounts("self/mountinfo", "").mkdir("run");
         assert_eq!(run(&r).reason, Some(VmUnavailableReason::VmManagerDisabled));
     }
 

@@ -85,7 +85,6 @@ pub struct UnraidVmPowerArgs {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct VmPowerOutput {
     #[orca(description = "The VM's id.")]

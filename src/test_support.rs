@@ -46,6 +46,23 @@ impl FakeRoot {
         self
     }
 
+    /// Write a `/proc/mounts`-style table at `rel` in `/proc/self/mountinfo` form.
+    pub fn write_mounts(&self, rel: &str, table: &str) -> &Self {
+        let mountinfo: String = table
+            .lines()
+            .filter_map(|line| {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                let [source, mountpoint, fstype, opts, ..] = f.as_slice() else {
+                    return None;
+                };
+                Some(format!(
+                    "1 0 0:0 / {mountpoint} {opts} - {fstype} {source} {opts}\n"
+                ))
+            })
+            .collect();
+        self.write(rel, &mountinfo)
+    }
+
     pub fn mkdir(&self, rel: &str) -> &Self {
         fs::create_dir_all(self.0.join(rel)).unwrap();
         self

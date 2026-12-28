@@ -51,8 +51,7 @@ pub(crate) const EDIT_FIELDS: &[(&str, &str)] = &[
     ("shareCachePool2", "cachePool2"),
 ];
 
-#[orca_struct]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[orca_struct(eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareCache {
     pub share: String,
@@ -385,7 +384,6 @@ pub struct UnraidShareCacheArgs {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareCacheOutput {
     pub shares: Vec<ShareCache>,

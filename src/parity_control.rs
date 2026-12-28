@@ -100,7 +100,6 @@ pub struct UnraidParityControlArgs {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ParityControlOutput {
     #[orca(description = "The parity action requested.")]

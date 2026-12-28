@@ -122,7 +122,6 @@ pub struct UnraidVmAutostartArgs {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct VmAutostartOutput {
     #[orca(description = "The VM's name.")]

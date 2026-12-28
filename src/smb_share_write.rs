@@ -335,7 +335,6 @@ pub struct UnraidSmbShareSetArgs {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SmbShareSetOutput {
     #[orca(description = "The user share.")]

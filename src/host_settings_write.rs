@@ -207,7 +207,6 @@ pub(crate) fn identity_allowed(state: &ArrayState) -> Result<()> {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct HostSettingsSetOutput {
     #[orca(

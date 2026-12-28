@@ -85,7 +85,6 @@ pub(crate) fn check(mounts_path: &str) -> Vec<Finding> {
 mod tests {
     use super::*;
     use crate::test_support::FakeRoot;
-    use plugin_toolkit::storage::mount_table::parse_linux_proc_mounts;
 
     const MOUNTS: &str = "\
 /dev/md1p1 /mnt/disk1 xfs rw,noatime 0 0
@@ -97,7 +96,9 @@ mod tests {
 ";
 
     fn by_target(t: &str) -> MountEntry {
-        parse_linux_proc_mounts(MOUNTS)
+        let r = FakeRoot::new("cifs-entry");
+        r.write_mounts("mounts", MOUNTS);
+        read_mounts(&format!("{}/mounts", r.str()))
             .into_iter()
             .find(|m| m.mountpoint == t)
             .unwrap()
@@ -127,7 +128,7 @@ mod tests {
     #[test]
     fn mixed_mounts_yield_ok_and_warn() {
         let r = FakeRoot::new("cifs");
-        r.write("mounts", MOUNTS);
+        r.write_mounts("mounts", MOUNTS);
         let f = check(&format!("{}/mounts", r.str()));
         let ok = f.iter().find(|f| f.id == "cifs-mapposix").unwrap();
         assert_eq!(ok.severity, Severity::Ok);
@@ -142,7 +143,7 @@ mod tests {
     #[test]
     fn no_smb_mounts_yields_nothing() {
         let r = FakeRoot::new("cifs-none");
-        r.write("mounts", "/dev/sda1 / ext4 rw 0 0\n");
+        r.write_mounts("mounts", "/dev/sda1 / ext4 rw 0 0\n");
         assert!(check(&format!("{}/mounts", r.str())).is_empty());
         assert!(check("/nonexistent/mounts").is_empty());
     }

@@ -40,8 +40,7 @@ pub(crate) fn start() -> Result<String> {
     start_in(Path::new(VAR_INI), Path::new(EMHTTPD_SOCKET))
 }
 
-#[orca_struct]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[orca_struct(eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MoverStatus {
     pub active: bool,
@@ -94,7 +93,6 @@ pub struct UnraidMoverRunArgs {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MoverRunOutput {
     #[orca(description = "Running before this call; a running mover is not started again.")]

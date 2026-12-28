@@ -35,7 +35,7 @@ const MAX_TEMPLATE_BYTES: usize = 1 << 20;
 const MAX_INSPECT_BYTES: usize = 1 << 20;
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 #[serde(
     tag = "op",
     content = "payload",
@@ -150,7 +150,6 @@ pub enum PrivilegedOp {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 pub struct PrivilegedReply {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
