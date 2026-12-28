@@ -326,7 +326,6 @@ async fn changed_since_copy(
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct StepOutcome {
     pub action: String,
@@ -1359,7 +1358,6 @@ pub struct UnraidDockerStatusArgs {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct DockerContainerStatus {
     pub name: String,
@@ -1388,7 +1386,6 @@ pub struct DockerContainerStatus {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct VolumeLabelStatus {
     pub name: String,
@@ -1402,7 +1399,7 @@ pub struct VolumeLabelStatus {
 
 #[orca_struct]
 #[orca(description = "How many resources on the host carry every ownership label.")]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelCoverage {
     pub containers: usize,
@@ -1412,7 +1409,6 @@ pub struct LabelCoverage {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct DockerStatusOutput {
     pub containers: Vec<DockerContainerStatus>,
@@ -1519,7 +1515,6 @@ async fn unraid_docker_status(
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct DockerChange {
     pub dry_run: bool,
@@ -1564,7 +1559,7 @@ pub struct DockerChange {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelWrite {
     #[orca(description = "`container` or `volume`.")]

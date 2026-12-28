@@ -83,7 +83,7 @@ impl VmRemediation {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VmAvailability {
     pub available: bool,

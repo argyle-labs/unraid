@@ -804,7 +804,6 @@ pub(crate) async fn delete_with(
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainerDeleteOutput {
     #[orca(description = "The container's Unraid id.")]

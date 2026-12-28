@@ -90,7 +90,6 @@ pub struct UnraidSchemaArgs {
 }
 
 #[orca_struct]
-#[derive(Debug)]
 pub struct PulledSchema {
     pub version: String,
     pub path: String,
@@ -99,7 +98,6 @@ pub struct PulledSchema {
 }
 
 #[orca_struct]
-#[derive(Debug)]
 pub struct DriftReport {
     pub probed_version: String,
     #[orca(
@@ -111,7 +109,6 @@ pub struct DriftReport {
 }
 
 #[orca_struct]
-#[derive(Debug)]
 pub struct UnraidSchemaOutput {
     #[orca(
         description = "Versions with a committed introspection JSON inside the `unraid-generated` crate."

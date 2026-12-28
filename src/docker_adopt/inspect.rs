@@ -15,7 +15,7 @@ use super::spec::{self, MountKind, MountSpec, RunSpec};
 use crate::labels;
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerInspect {
     #[serde(default)]
@@ -38,7 +38,7 @@ pub struct ContainerInspect {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerConfig {
     #[serde(default)]
@@ -65,7 +65,7 @@ pub struct ContainerConfig {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct HostConfig {
     #[serde(default)]
@@ -87,7 +87,7 @@ pub struct HostConfig {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct PortBinding {
     #[serde(default)]
@@ -97,7 +97,7 @@ pub struct PortBinding {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct RestartPolicy {
     #[serde(default)]
@@ -107,7 +107,7 @@ pub struct RestartPolicy {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct LogConfig {
     #[serde(default, rename = "Type")]
@@ -117,7 +117,7 @@ pub struct LogConfig {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct DeviceRequest {
     #[serde(default)]
@@ -131,7 +131,7 @@ pub struct DeviceRequest {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct MountPoint {
     #[serde(default, rename = "Type")]
@@ -149,7 +149,7 @@ pub struct MountPoint {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerState {
     #[serde(default)]
@@ -163,7 +163,7 @@ pub struct ContainerState {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct NetworkSettings {
     #[serde(default)]
@@ -171,7 +171,7 @@ pub struct NetworkSettings {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct NetworkEndpoint {
     #[serde(default)]
@@ -179,7 +179,7 @@ pub struct NetworkEndpoint {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct ImageInspect {
     #[serde(default)]
@@ -191,7 +191,7 @@ pub struct ImageInspect {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct ImageConfig {
     #[serde(default)]
@@ -209,7 +209,7 @@ pub struct ImageConfig {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct VolumeInspect {
     #[serde(default)]

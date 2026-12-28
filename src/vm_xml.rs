@@ -42,7 +42,7 @@ const SECRET_VALUE_MARKERS: &[&str] = &["password=", "token=", "secret="];
 
 #[orca_struct]
 #[orca(description = "XML with its secrets removed.")]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 pub struct Redacted {
     pub xml: String,
     #[orca(description = "True when anything was removed.")]
@@ -169,7 +169,7 @@ pub(crate) fn redact(xml: &str) -> Result<Redacted> {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VmXml {
     pub name: String,
@@ -182,7 +182,6 @@ pub struct VmXml {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct VmXmlOutput {
     pub vms: Vec<VmXml>,

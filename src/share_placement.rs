@@ -45,7 +45,7 @@ const TO_PRIMARY: &str = "secondaryToPrimary";
 const PAUSE_OPEN_FILES: &str = "pause clients holding the share's files open (e.g. Time Machine backups; the mover skips open files)";
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Placement {
     #[orca(description = "`array` or a pool name.")]
@@ -127,7 +127,7 @@ impl Placement {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocationUsage {
     #[orca(description = "A pool name, or `array` for all array disks together.")]
@@ -303,7 +303,7 @@ fn usage_of(
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareDetail {
     pub share: String,
@@ -500,7 +500,6 @@ async fn unraid_share_detail(args: UnraidShareDetailArgs, _ctx: &ToolCtx) -> Res
 }
 
 #[orca_struct(args)]
-#[derive(Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct UnraidShareUpdateArgs {
     #[orca(description = "User share name (`/mnt/user/<share>`).")]
@@ -537,7 +536,6 @@ pub struct UnraidShareUpdateArgs {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareUpdateOutput {
     #[orca(description = "The share's placement before this call.")]

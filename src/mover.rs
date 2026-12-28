@@ -41,7 +41,7 @@ pub(crate) fn start() -> Result<String> {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MoverStatus {
     pub active: bool,
@@ -94,7 +94,6 @@ pub struct UnraidMoverRunArgs {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MoverRunOutput {
     #[orca(description = "Running before this call; a running mover is not started again.")]
