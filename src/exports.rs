@@ -236,14 +236,42 @@ impl UnraidExports {
     }
 }
 
-fn share_of(entry: ExportEntry) -> Share {
-    let has = |o: &str| entry.options.iter().any(|x| x == o);
-    let access = match (has("rw"), has("ro")) {
-        (true, false) => ShareAccess::ReadWrite,
-        (false, _) => ShareAccess::ReadOnly,
-        (true, true) => ShareAccess::Unknown,
+fn writable(group: &str, inherited: Option<bool>) -> Option<bool> {
+    group.split(',').fold(inherited, |acc, opt| match opt {
+        "rw" => Some(true),
+        "ro" => Some(false),
+        _ => acc,
+    })
+}
+
+fn access_of(line: &str) -> ShareAccess {
+    let clients = line
+        .trim()
+        .strip_prefix('"')
+        .and_then(|r| r.split_once('"'));
+    let Some((_, clients)) = clients else {
+        return ShareAccess::Unknown;
     };
-    Share {
+    let mut default = None;
+    let mut per_client = Vec::new();
+    for tok in clients.split_whitespace() {
+        if let Some(group) = tok.strip_prefix('-') {
+            default = writable(group, default);
+        } else if let Some((_, group)) = tok.split_once('(') {
+            per_client.push(writable(group.trim_end_matches(')'), default).unwrap_or(false));
+        }
+    }
+    match (per_client.iter().all(|w| *w), per_client.iter().any(|w| *w)) {
+        _ if per_client.is_empty() => ShareAccess::Unknown,
+        (true, _) => ShareAccess::ReadWrite,
+        (false, false) => ShareAccess::ReadOnly,
+        (false, true) => ShareAccess::Unknown,
+    }
+}
+
+fn share_of(line: &str) -> Option<Share> {
+    let entry = UnraidExports::entry_from_exports(line)?;
+    Some(Share {
         id: entry.path.clone(),
         source: entry.path.clone(),
         target: None,
@@ -252,15 +280,18 @@ fn share_of(entry: ExportEntry) -> Share {
         kind: ShareKind::Export,
         path: Some(entry.path),
         members: entry.allowed_clients,
-        access,
+        access: access_of(line),
         health: ShareHealth::Unknown,
-    }
+    })
+}
+
+fn exports_text() -> Result<String, StorageError> {
+    fs::read_to_string(EXPORTS_FILE)
+        .map_err(|e| StorageError::Other(format!("read {EXPORTS_FILE}: {e}")))
 }
 
 fn read_live() -> Result<Vec<ExportEntry>, StorageError> {
-    let text = fs::read_to_string(EXPORTS_FILE)
-        .map_err(|e| StorageError::Other(format!("read {EXPORTS_FILE}: {e}")))?;
-    let mut out: Vec<ExportEntry> = text
+    let mut out: Vec<ExportEntry> = exports_text()?
         .lines()
         .filter_map(UnraidExports::entry_from_exports)
         .collect();
@@ -723,7 +754,9 @@ impl StorageBackend for UnraidExports {
     }
 
     async fn list_shares(&self) -> Result<Vec<Share>, StorageError> {
-        Ok(read_live()?.into_iter().map(share_of).collect())
+        let mut shares: Vec<Share> = exports_text()?.lines().filter_map(share_of).collect();
+        shares.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(shares)
     }
 
     async fn upsert_export(&self, entry: &ExportEntry) -> Result<ExportEntry, StorageError> {
@@ -795,7 +828,7 @@ mod tests {
 
     #[test]
     fn an_export_lists_as_a_share_granted_to_its_clients() {
-        let share = |line: &str| share_of(UnraidExports::entry_from_exports(line).unwrap());
+        let share = |line: &str| share_of(line).unwrap();
         let s = share(r#""/mnt/user/backups" -fsid=106 10.0.0.0/24(rw,async) 100.64.0.0/10(rw)"#);
         assert_eq!(s.kind, ShareKind::Export);
         assert_eq!(s.path.as_deref(), Some("/mnt/user/backups"));
@@ -809,6 +842,18 @@ mod tests {
         assert_eq!(
             share(r#""/mnt/user/iso" 10.0.0.1(rw) 10.0.0.2(ro)"#).access,
             ShareAccess::Unknown
+        );
+        assert_eq!(
+            share(r#""/mnt/user/iso" 10.0.0.1(rw) 10.0.0.2(async)"#).access,
+            ShareAccess::Unknown
+        );
+        assert_eq!(
+            share(r#""/mnt/user/iso" -fsid=9,rw 10.0.0.1(async) 10.0.0.2(sec=sys)"#).access,
+            ShareAccess::ReadWrite
+        );
+        assert_eq!(
+            share(r#""/mnt/user/iso" -rw 10.0.0.1(ro) 10.0.0.2(ro)"#).access,
+            ShareAccess::ReadOnly
         );
     }
 
