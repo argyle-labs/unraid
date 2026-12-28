@@ -32,7 +32,6 @@ fn main() -> plugin_toolkit::anyhow::Result<()> {
         std::process::exit(if reply.ok { 0 } else { 1 });
     }
     Plugin::named("unraid")
-        .version(env!("CARGO_PKG_VERSION"))
         .tools(["unraid."])
         .topology(unraid::topology::UnraidTopology)
         .unit(unraid::unit_provider::UnraidUnitProvider)
