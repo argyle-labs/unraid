@@ -14,8 +14,7 @@ use plugin_toolkit::serde_json::{Value, json};
 use super::spec::{self, MountKind, MountSpec, RunSpec};
 use crate::labels;
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerInspect {
     #[serde(default)]
@@ -37,8 +36,7 @@ pub struct ContainerInspect {
     pub network_settings: NetworkSettings,
 }
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerConfig {
     #[serde(default)]
@@ -64,8 +62,7 @@ pub struct ContainerConfig {
     pub open_stdin: bool,
 }
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct HostConfig {
     #[serde(default)]
@@ -86,8 +83,7 @@ pub struct HostConfig {
     pub pids_limit: Option<i64>,
 }
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct PortBinding {
     #[serde(default)]
@@ -96,8 +92,7 @@ pub struct PortBinding {
     pub host_port: String,
 }
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct RestartPolicy {
     #[serde(default)]
@@ -106,8 +101,7 @@ pub struct RestartPolicy {
     pub maximum_retry_count: i64,
 }
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct LogConfig {
     #[serde(default, rename = "Type")]
@@ -116,8 +110,7 @@ pub struct LogConfig {
     pub config: Option<BTreeMap<String, String>>,
 }
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct DeviceRequest {
     #[serde(default)]
@@ -130,8 +123,7 @@ pub struct DeviceRequest {
     pub capabilities: Option<Vec<Vec<String>>>,
 }
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct MountPoint {
     #[serde(default, rename = "Type")]
@@ -148,8 +140,7 @@ pub struct MountPoint {
     pub propagation: String,
 }
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerState {
     #[serde(default)]
@@ -162,24 +153,21 @@ pub struct ContainerState {
     pub finished_at: String,
 }
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct NetworkSettings {
     #[serde(default)]
     pub networks: Option<BTreeMap<String, NetworkEndpoint>>,
 }
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct NetworkEndpoint {
     #[serde(default)]
     pub aliases: Option<Vec<String>>,
 }
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct ImageInspect {
     #[serde(default)]
@@ -190,8 +178,7 @@ pub struct ImageInspect {
     pub config: ImageConfig,
 }
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct ImageConfig {
     #[serde(default)]
@@ -208,8 +195,7 @@ pub struct ImageConfig {
     pub labels: Option<BTreeMap<String, String>>,
 }
 
-#[orca_struct]
-#[derive(Default)]
+#[orca_struct(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct VolumeInspect {
     #[serde(default)]

@@ -54,8 +54,7 @@ impl Paths {
     }
 }
 
-#[orca_struct]
-#[derive(PartialEq, Eq)]
+#[orca_struct(eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FsidExport {
     pub path: String,
@@ -73,8 +72,7 @@ pub struct FsidExport {
     pub mount_count: u32,
 }
 
-#[orca_struct]
-#[derive(PartialEq, Eq)]
+#[orca_struct(eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FsidDuplicate {
     pub fsid: String,

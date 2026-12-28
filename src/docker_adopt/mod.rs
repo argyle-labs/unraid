@@ -1397,9 +1397,8 @@ pub struct VolumeLabelStatus {
     pub missing_labels: Vec<String>,
 }
 
-#[orca_struct]
+#[orca_struct(default)]
 #[orca(description = "How many resources on the host carry every ownership label.")]
-#[derive(Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelCoverage {
     pub containers: usize,

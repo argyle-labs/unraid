@@ -44,8 +44,7 @@ const TO_SECONDARY: &str = "primaryToSecondary";
 const TO_PRIMARY: &str = "secondaryToPrimary";
 const PAUSE_OPEN_FILES: &str = "pause clients holding the share's files open (e.g. Time Machine backups; the mover skips open files)";
 
-#[orca_struct]
-#[derive(PartialEq, Eq)]
+#[orca_struct(eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Placement {
     #[orca(description = "`array` or a pool name.")]
@@ -126,8 +125,7 @@ impl Placement {
     }
 }
 
-#[orca_struct]
-#[derive(PartialEq, Eq)]
+#[orca_struct(eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocationUsage {
     #[orca(description = "A pool name, or `array` for all array disks together.")]
@@ -302,8 +300,7 @@ fn usage_of(
     Ok(usage)
 }
 
-#[orca_struct]
-#[derive(PartialEq, Eq)]
+#[orca_struct(eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareDetail {
     pub share: String,
