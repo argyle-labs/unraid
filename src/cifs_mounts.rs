@@ -85,19 +85,19 @@ pub(crate) fn check(mounts_path: &str) -> Vec<Finding> {
 mod tests {
     use super::*;
     use crate::test_support::FakeRoot;
-    use plugin_toolkit::storage::mount_table::parse_linux_proc_mounts;
+    use plugin_toolkit::storage::mount_table::parse_linux_mountinfo;
 
     const MOUNTS: &str = "\
-/dev/md1p1 /mnt/disk1 xfs rw,noatime 0 0
-//willow/data /mnt/remotes/willow_data cifs rw,vers=3.1.1,mapposix,uid=99 0 0
-//maple/My\\040Share /mnt/remotes/maple\\040share cifs rw,vers=3.0,nomapposix 0 0
-//thor/dl /mnt/remotes/dl cifs rw,vers=2.1,mapchars 0 0
-//odin/x /mnt/remotes/x cifs rw,vers=3.1.1,posix 0 0
-//loki/y /mnt/remotes/y cifs rw,vers=2.0,posix 0 0
+1 1 0:0 / /mnt/disk1 rw,noatime - xfs /dev/md1p1
+1 1 0:0 / /mnt/remotes/willow_data rw,vers=3.1.1,mapposix,uid=99 - cifs //willow/data
+1 1 0:0 / /mnt/remotes/maple\\040share rw,vers=3.0,nomapposix - cifs //maple/My\\040Share
+1 1 0:0 / /mnt/remotes/dl rw,vers=2.1,mapchars - cifs //thor/dl
+1 1 0:0 / /mnt/remotes/x rw,vers=3.1.1,posix - cifs //odin/x
+1 1 0:0 / /mnt/remotes/y rw,vers=2.0,posix - cifs //loki/y
 ";
 
     fn by_target(t: &str) -> MountEntry {
-        parse_linux_proc_mounts(MOUNTS)
+        parse_linux_mountinfo(MOUNTS)
             .into_iter()
             .find(|m| m.mountpoint == t)
             .unwrap()
@@ -127,8 +127,8 @@ mod tests {
     #[test]
     fn mixed_mounts_yield_ok_and_warn() {
         let r = FakeRoot::new("cifs");
-        r.write("mounts", MOUNTS);
-        let f = check(&format!("{}/mounts", r.str()));
+        r.write("self/mountinfo", MOUNTS);
+        let f = check(&format!("{}/self/mountinfo", r.str()));
         let ok = f.iter().find(|f| f.id == "cifs-mapposix").unwrap();
         assert_eq!(ok.severity, Severity::Ok);
         assert!(ok.detail.contains("//willow/data"));
@@ -142,8 +142,8 @@ mod tests {
     #[test]
     fn no_smb_mounts_yields_nothing() {
         let r = FakeRoot::new("cifs-none");
-        r.write("mounts", "/dev/sda1 / ext4 rw 0 0\n");
-        assert!(check(&format!("{}/mounts", r.str())).is_empty());
+        r.write("self/mountinfo", "1 1 0:0 / / rw - ext4 /dev/sda1\n");
+        assert!(check(&format!("{}/self/mountinfo", r.str())).is_empty());
         assert!(check("/nonexistent/mounts").is_empty());
     }
 }

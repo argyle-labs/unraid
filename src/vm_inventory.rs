@@ -103,11 +103,11 @@ mod tests {
 
     use crate::test_support::FakeRoot;
 
-    const MOUNTED: &str = "/dev/loop3 /etc/libvirt btrfs rw 0 0\n";
+    const MOUNTED: &str = "1 1 0:0 / /etc/libvirt rw - btrfs /dev/loop3\n";
 
     fn fake(mounts: &str) -> FakeRoot {
         let r = FakeRoot::new("qemu");
-        r.write("mounts", mounts)
+        r.write("self/mountinfo", mounts)
             .mkdir("run")
             .mkdir("qemu/autostart")
             .mkdir("qemu/networks");

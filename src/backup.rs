@@ -26,7 +26,7 @@ use plugin_toolkit::serde_json::{self, Value, json};
 /// The normal flash-booted config directory.
 const BOOT_CONFIG: &str = "/boot/config";
 /// The kernel mount table this module reads to resolve the config location.
-const MOUNTS: &str = "/proc/mounts";
+const MOUNTS: &str = "/proc/self/mountinfo";
 /// The tar written into `payload_dir` holding the captured config tree.
 const PAYLOAD_TAR: &str = "config.tar";
 /// The sidecar recording where the config tree was captured from, so restore

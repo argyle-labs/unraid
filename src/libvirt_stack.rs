@@ -31,7 +31,7 @@ pub(crate) enum LibvirtStack {
 }
 
 pub(crate) fn probe(proc_root: &str, run_dir: &str) -> LibvirtStack {
-    let mounted = read_mounts(&format!("{proc_root}/mounts"))
+    let mounted = read_mounts(&format!("{proc_root}/self/mountinfo"))
         .iter()
         .any(|m| m.mountpoint == "/etc/libvirt");
     if !mounted {
@@ -83,12 +83,11 @@ mod tests {
     use super::*;
     use crate::test_support::FakeRoot;
 
-    const MOUNTED: &str =
-        "/dev/loop2 /var/lib/docker btrfs rw 0 0\n/dev/loop3 /etc/libvirt btrfs rw 0 0\n";
+    const MOUNTED: &str = "1 1 0:0 / /var/lib/docker rw - btrfs /dev/loop2\n1 1 0:0 / /etc/libvirt rw - btrfs /dev/loop3\n";
 
     fn fake(mounts: &str, pid: Option<&str>) -> FakeRoot {
         let r = FakeRoot::new("libvirt");
-        r.write("mounts", mounts).mkdir("run");
+        r.write("self/mountinfo", mounts).mkdir("run");
         if let Some(p) = pid {
             r.write("run/libvirtd.pid", p);
         }
@@ -102,7 +101,10 @@ mod tests {
     #[test]
     fn mount_match_is_exact_on_the_target() {
         assert_eq!(
-            run(&fake("/dev/loop3 /etc/libvirt-old btrfs rw 0 0\n", None)),
+            run(&fake(
+                "1 1 0:0 / /etc/libvirt-old rw - btrfs /dev/loop3\n",
+                None
+            )),
             LibvirtStack::ImageNotMounted
         );
     }
@@ -132,7 +134,7 @@ mod tests {
         let r = fake("", None);
         let rd = format!("{}/run", r.str());
         assert!(check(r.str(), &rd).is_empty());
-        r.write("mounts", MOUNTED);
+        r.write("self/mountinfo", MOUNTED);
         let w = &check(r.str(), &rd)[0];
         assert_eq!(w.severity, Severity::Warn);
         assert!(w.detail.contains("Enable VMs = No") && !w.detail.contains("rc.libvirt"));

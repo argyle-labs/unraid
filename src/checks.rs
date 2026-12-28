@@ -92,7 +92,7 @@ pub async fn diagnose_typed(_args: DiagnoseArgs) -> Vec<Finding> {
     .into_iter()
     .flatten()
     .chain(crate::zfs_health::check("/proc/spl/kstat/zfs"))
-    .chain(crate::cifs_mounts::check("/proc/mounts"))
+    .chain(crate::cifs_mounts::check("/proc/self/mountinfo"))
     .chain(crate::libvirt_stack::check("/proc", "/var/run/libvirt"))
     .chain(crate::nfs_hygiene::check("/etc/exports"))
     .chain(crate::vm_inventory::check(

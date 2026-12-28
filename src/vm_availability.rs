@@ -364,7 +364,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::test_support::FakeRoot;
 
-    const MOUNTED: &str = "/dev/loop3 /etc/libvirt btrfs rw 0 0\n";
+    const MOUNTED: &str = "1 1 0:0 / /etc/libvirt rw - btrfs /dev/loop3\n";
     const VMX: &str = "processor\t: 0\nflags\t\t: fpu vme vmx sse\n";
 
     fn run_with(api: &ApiView, r: &FakeRoot) -> VmAvailability {
@@ -392,7 +392,7 @@ pub(crate) mod tests {
     fn fake(cpuinfo: &str, mounts: &str) -> FakeRoot {
         let r = FakeRoot::new("vmavail");
         r.write("cpuinfo", cpuinfo)
-            .write("mounts", mounts)
+            .write("self/mountinfo", mounts)
             .mkdir("run");
         r
     }
@@ -518,7 +518,7 @@ pub(crate) mod tests {
     #[test]
     fn unreadable_cpuinfo_does_not_claim_unsupported() {
         let r = FakeRoot::new("vmavail");
-        r.write("mounts", "").mkdir("run");
+        r.write("self/mountinfo", "").mkdir("run");
         assert_eq!(run(&r).reason, Some(VmUnavailableReason::VmManagerDisabled));
     }
 
