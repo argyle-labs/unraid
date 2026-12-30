@@ -1,11 +1,9 @@
-//! Unraid endpoint registry — `unraid.{list,detail,create,update,delete}`.
+//! Unraid endpoint registry.
 //!
-//! `#[endpoint_resource]` generates the row struct, the `endpoint_db::*` CRUD
-//! helpers and the `list`/`detail` tools. `create`/`update`/`delete` are
-//! hand-written below because the shared `endpoints` table persists only
-//! `routes`/`enabled`/`insecure`: a `#[secret]` column would be silently
-//! dropped on write. The API key lives in the secrets domain under
-//! `unraid.<endpoint>.api_key` instead.
+//! Endpoints are typed config reconciled by orca; `#[endpoint_resource]` owns
+//! their table and generates no tools. The shared `endpoints` table persists
+//! only `routes`/`enabled`/`insecure`, so the API key lives in the secrets
+//! domain under `unraid.<endpoint>.api_key`.
 //!
 //! Addressing is the endpoint's `routes`, tried in order by
 //! [`route::resolve_reachable`]. An endpoint with no routes at all, on a host
@@ -26,7 +24,7 @@ pub const LOCAL_URL: &str = "http://127.0.0.1";
 /// emhttp's state file; carries the host's current `csrf_token`.
 const VAR_INI: &str = "/var/local/emhttp/var.ini";
 
-#[endpoint_resource(plugin = "unraid", skip = "create, update, delete")]
+#[endpoint_resource(plugin = "unraid", skip = "list,detail,create,update,delete")]
 pub struct UnraidEndpoint {
     /// Accept self-signed TLS certs on https routes.
     pub insecure: bool,
@@ -36,25 +34,11 @@ fn api_key_secret(name: &str) -> Result<secrets::SecretRef> {
     secrets::scoped_name(PROVIDER, name, "api_key")
 }
 
-fn set_api_key(name: &str, key: &str) -> Result<()> {
-    secrets::set(
-        api_key_secret(name)?.as_str(),
-        key,
-        Some(&format!("unraid API key for endpoint '{name}'")),
-    )?;
-    Ok(())
-}
-
 fn api_key(name: &str) -> Result<String> {
     secrets::get(api_key_secret(name)?.as_str())?
         .map(|k| k.expose_secret().clone())
         .filter(|k| !k.is_empty())
-        .ok_or_else(|| {
-            anyhow!(
-                "no api_key configured for endpoint '{name}'; set one with \
-                 `unraid.update --name {name} --api-key <key>`"
-            )
-        })
+        .ok_or_else(|| anyhow!("no api_key configured for endpoint '{name}'"))
 }
 
 /// `csrf_token` from emhttp's `var.ini` contents (`csrf_token="…"`).
@@ -120,8 +104,7 @@ async fn resolve_config_with(row: &EndpointRow, var_ini: &Path) -> Result<Config
         if !var_ini.exists() {
             bail!(
                 "endpoint '{}' has no routes and this host is not an Unraid server; \
-                 register one with `unraid.update --name {} --route kind=scheme://host`",
-                row.name,
+                 give it a route in its endpoint config",
                 row.name
             );
         }
@@ -135,199 +118,11 @@ async fn resolve_config_with(row: &EndpointRow, var_ini: &Path) -> Result<Config
         .csrf_token(csrf))
 }
 
-/// Endpoint names become the middle segment of `unraid.<name>.api_key`; a `.`
-/// or other separator would split into a different secret scope.
-fn validate_name(name: &str) -> Result<()> {
-    let ok = (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    if !ok {
-        bail!("invalid endpoint name '{name}': must match ^[A-Za-z0-9_-]{{1,64}}$");
-    }
-    Ok(())
-}
-
-fn entry(row: &EndpointRow) -> EndpointEntry {
-    EndpointEntry {
-        name: row.name.clone(),
-        insecure: row.insecure,
-        routes: row.routes.clone(),
-        enabled: row.enabled,
-    }
-}
-
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
-pub struct UnraidCreateArgs {
-    #[arg(long)]
-    pub name: String,
-    #[orca(
-        description = "Unraid API key, sent as `x-api-key` and stored in the secrets domain. Mint one with `unraid-api apikey --create --name \"orca collector\"`."
-    )]
-    #[arg(long)]
-    #[serde(alias = "api_key")]
-    pub api_key: String,
-    #[orca(description = "Accept self-signed TLS certs on https routes.")]
-    #[arg(long)]
-    #[serde(default)]
-    pub insecure: bool,
-    #[orca(
-        description = "Reachable path(s), tried in order. Repeatable: `--route kind=url` or a JSON object, e.g. `--route lan_v4=http://10.0.0.5`. Omit to reach the API on loopback when orca runs on the Unraid host itself."
-    )]
-    #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
-    #[serde(default)]
-    pub routes: Vec<Route>,
-}
-
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
-pub struct UnraidCreateOutput {
-    pub endpoint: EndpointEntry,
-}
-
-#[orca_tool(
-    id = "01a2924d-bf1a-7968-9df5-655b4975b3e0",
-    domain = "unraid",
-    verb = "create",
-    role = "admin",
-    description = "Register an Unraid endpoint. The API key goes to the secrets domain, never the endpoint row."
-)]
-pub(crate) async fn unraid_create(
-    args: UnraidCreateArgs,
-    _ctx: &ToolCtx,
-) -> Result<UnraidCreateOutput> {
-    validate_name(&args.name)?;
-    if args.api_key.trim().is_empty() {
-        bail!("api_key must not be empty");
-    }
-    let row = EndpointRow {
-        name: args.name,
-        insecure: args.insecure,
-        routes: Routes::from(args.routes),
-        enabled: true,
-    };
-    endpoint_db::insert(&row).map_err(|e| runtime::map_insert_conflict(e, PROVIDER, &row.name))?;
-    if let Err(e) = set_api_key(&row.name, &args.api_key) {
-        if let Err(rollback) = endpoint_db::remove(&row.name) {
-            tracing::warn!(endpoint = %row.name, error = %rollback, "rollback of endpoint row failed");
-        }
-        return Err(e);
-    }
-    Ok(UnraidCreateOutput {
-        endpoint: entry(&row),
-    })
-}
-
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
-pub struct UnraidUpdateArgs {
-    #[arg(long)]
-    pub name: String,
-    #[orca(description = "Replace the stored API key.")]
-    #[arg(long)]
-    #[serde(alias = "api_key")]
-    pub api_key: Option<String>,
-    #[arg(long)]
-    pub insecure: Option<bool>,
-    #[orca(
-        description = "Replace the reachable-path set. Repeatable: `--route kind=url` or a JSON object. Omit to leave routes unchanged."
-    )]
-    #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
-    #[serde(default)]
-    pub routes: Vec<Route>,
-    #[arg(long)]
-    pub enabled: Option<bool>,
-}
-
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
-pub struct UnraidUpdateOutput {
-    pub endpoint: EndpointEntry,
-    pub applied: Vec<String>,
-}
-
-#[orca_tool(
-    id = "01a2924d-bf1a-744d-aa2f-be14021f149c",
-    domain = "unraid",
-    verb = "update",
-    role = "admin",
-    description = "Patch an Unraid endpoint. `api_key` is written to the secrets domain."
-)]
-async fn unraid_update(args: UnraidUpdateArgs, _ctx: &ToolCtx) -> Result<UnraidUpdateOutput> {
-    validate_name(&args.name)?;
-    if args.api_key.as_deref().is_some_and(|k| k.trim().is_empty()) {
-        bail!("api_key must not be empty");
-    }
-    let mut row = endpoint_db::get(&args.name)?
-        .ok_or_else(|| runtime::missing_row_error(PROVIDER, &args.name))?;
-    let mut applied = Vec::new();
-    if let Some(v) = args.insecure {
-        row.insecure = v;
-        applied.push("insecure".to_string());
-    }
-    if !args.routes.is_empty() {
-        row.routes = Routes::from(args.routes);
-        applied.push("routes".to_string());
-    }
-    if let Some(v) = args.enabled {
-        row.enabled = v;
-        applied.push("enabled".to_string());
-    }
-    if applied.is_empty() && args.api_key.is_none() {
-        bail!("no fields to update; pass at least one flag");
-    }
-    if !applied.is_empty() && !endpoint_db::update(&row)? {
-        bail!("update reported no row change for `{}`", row.name);
-    }
-    if let Some(key) = args.api_key {
-        set_api_key(&row.name, &key)?;
-        applied.push("api_key".to_string());
-    }
-    Ok(UnraidUpdateOutput {
-        endpoint: entry(&row),
-        applied,
-    })
-}
-
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
-pub struct UnraidDeleteArgs {
-    #[arg(long)]
-    pub name: String,
-}
-
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
-pub struct UnraidDeleteOutput {
-    pub name: String,
-    pub changed: bool,
-    pub secret_removed: bool,
-}
-
-#[orca_tool(
-    id = "01a2924d-bf1a-7b64-87cd-09fcf4b34b06",
-    domain = "unraid",
-    verb = "delete",
-    role = "admin",
-    description = "Remove an Unraid endpoint and its stored API key."
-)]
-async fn unraid_delete(args: UnraidDeleteArgs, _ctx: &ToolCtx) -> Result<UnraidDeleteOutput> {
-    validate_name(&args.name)?;
-    let changed = endpoint_db::remove(&args.name)?;
-    let secret_removed = secrets::delete(api_key_secret(&args.name)?.as_str())?;
-    Ok(UnraidDeleteOutput {
-        name: args.name,
-        changed,
-        secret_removed,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Client;
-    use crate::test_support::{Store, ctx, rt, with_store};
+    use crate::test_support::{Store, rt, seed, with_store};
     use plugin_toolkit::abi::DbValue;
     use std::cell::RefCell;
     use std::path::PathBuf;
@@ -341,15 +136,6 @@ mod tests {
         let path = dir.path().join("var.ini");
         std::fs::write(&path, format!("csrf_token=\"{token}\"\n")).unwrap();
         (dir, path)
-    }
-
-    fn create_args(name: &str, api_key: &str, routes: Vec<Route>) -> UnraidCreateArgs {
-        UnraidCreateArgs {
-            name: name.into(),
-            api_key: api_key.into(),
-            insecure: false,
-            routes,
-        }
     }
 
     #[test]
@@ -373,9 +159,7 @@ mod tests {
 
         let cfg = with_store(&store, || {
             rt.block_on(async {
-                unraid_create(create_args("tower-a", "k-stored", vec![route]), &ctx())
-                    .await
-                    .unwrap();
+                seed("tower-a", "k-stored", vec![route]);
                 let row = endpoint_db::require("tower-a").unwrap();
                 resolve_config(&row).await.unwrap()
             })
@@ -401,47 +185,13 @@ mod tests {
     }
 
     #[test]
-    fn update_replaces_the_stored_api_key() {
-        let rt = rt();
-        let store = Rc::new(RefCell::new(Store::default()));
-        let (out, cfg) = with_store(&store, || {
-            rt.block_on(async {
-                unraid_create(create_args("tower-b", "k-old", Vec::new()), &ctx())
-                    .await
-                    .unwrap();
-                let out = unraid_update(
-                    UnraidUpdateArgs {
-                        name: "tower-b".into(),
-                        api_key: Some("k-new".into()),
-                        ..Default::default()
-                    },
-                    &ctx(),
-                )
-                .await
-                .unwrap();
-                let row = endpoint_db::require("tower-b").unwrap();
-                let (_dir, ini) = var_ini("t");
-                (out, resolve_config_with(&row, &ini).await.unwrap())
-            })
-        });
-        assert_eq!(out.applied, vec!["api_key".to_string()]);
-        assert_eq!(cfg.api_key, "k-new");
-        assert_eq!(
-            cfg.headers().get("x-api-key").map(String::as_str),
-            Some("k-new")
-        );
-    }
-
-    #[test]
     fn no_routes_on_an_unraid_host_resolves_to_loopback_with_csrf() {
         let rt = rt();
         let store = Rc::new(RefCell::new(Store::default()));
         let (_dir, ini) = var_ini("LOCAL-CSRF");
         let cfg = with_store(&store, || {
             rt.block_on(async {
-                unraid_create(create_args("tower-c", "k", Vec::new()), &ctx())
-                    .await
-                    .unwrap();
+                seed("tower-c", "k", Vec::new());
                 let row = endpoint_db::require("tower-c").unwrap();
                 resolve_config_with(&row, &ini).await.unwrap()
             })
@@ -460,9 +210,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = with_store(&store, || {
             rt.block_on(async {
-                unraid_create(create_args("tower-g", "k", Vec::new()), &ctx())
-                    .await
-                    .unwrap();
+                seed("tower-g", "k", Vec::new());
                 let row = endpoint_db::require("tower-g").unwrap();
                 resolve_config_with(&row, &dir.path().join("var.ini"))
                     .await
@@ -485,9 +233,7 @@ mod tests {
         route.enabled = false;
         let err = with_store(&store, || {
             rt.block_on(async {
-                unraid_create(create_args("tower-h", "k", vec![route]), &ctx())
-                    .await
-                    .unwrap();
+                seed("tower-h", "k", vec![route]);
                 let row = endpoint_db::require("tower-h").unwrap();
                 resolve_config_with(&row, &ini).await.unwrap_err()
             })
@@ -526,46 +272,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_names_are_rejected_before_any_write() {
-        let rt = rt();
-        let store = Rc::new(RefCell::new(Store::default()));
-        let long = "a".repeat(65);
-        for name in ["", "a.b", "a b", "a/b", long.as_str()] {
-            let err = with_store(&store, || {
-                rt.block_on(unraid_create(create_args(name, "k", Vec::new()), &ctx()))
-                    .err()
-                    .unwrap()
-            });
-            assert!(err.to_string().contains("invalid endpoint name"), "{err}");
-        }
-        let s = store.borrow();
-        assert!(s.rows.is_empty());
-        assert!(s.secrets.is_empty());
-    }
-
-    #[test]
-    fn failed_secret_write_rolls_back_the_row() {
-        let rt = rt();
-        let store = Rc::new(RefCell::new(Store {
-            fail_secret_set: true,
-            ..Default::default()
-        }));
-        let err = with_store(&store, || {
-            rt.block_on(unraid_create(
-                create_args("tower-i", "k", Vec::new()),
-                &ctx(),
-            ))
-            .err()
-            .unwrap()
-        });
-        assert!(
-            format!("{err:#}").contains("secret backend unavailable"),
-            "{err:#}"
-        );
-        assert!(store.borrow().rows.is_empty());
-    }
-
-    #[test]
     fn missing_api_key_names_the_endpoint() {
         let rt = rt();
         let store = Rc::new(RefCell::new(Store::default()));
@@ -584,48 +290,6 @@ mod tests {
                 .contains("no api_key configured for endpoint 'tower-d'"),
             "{err}"
         );
-    }
-
-    #[test]
-    fn empty_api_key_is_rejected_before_any_write() {
-        let rt = rt();
-        let store = Rc::new(RefCell::new(Store::default()));
-        let err = with_store(&store, || {
-            rt.block_on(unraid_create(
-                create_args("tower-e", " ", Vec::new()),
-                &ctx(),
-            ))
-            .err()
-            .unwrap()
-        });
-        assert!(err.to_string().contains("api_key must not be empty"));
-        assert!(store.borrow().rows.is_empty());
-    }
-
-    #[test]
-    fn delete_removes_the_stored_api_key() {
-        let rt = rt();
-        let store = Rc::new(RefCell::new(Store::default()));
-        let out = with_store(&store, || {
-            rt.block_on(async {
-                unraid_create(create_args("tower-f", "k", Vec::new()), &ctx())
-                    .await
-                    .unwrap();
-                unraid_delete(
-                    UnraidDeleteArgs {
-                        name: "tower-f".into(),
-                    },
-                    &ctx(),
-                )
-                .await
-                .unwrap()
-            })
-        });
-        assert!(out.changed);
-        assert!(out.secret_removed);
-        let s = store.borrow();
-        assert!(s.rows.is_empty());
-        assert!(s.secrets.is_empty());
     }
 
     #[test]

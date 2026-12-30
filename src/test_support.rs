@@ -2,15 +2,12 @@
 
 use plugin_toolkit::abi::{DbOp, DbReply, DbRow, DbValue, SecretOp, SecretReply};
 use plugin_toolkit::capsink::with_cap_sink;
-use plugin_toolkit::contract::config::Config as OrcaConfig;
-use plugin_toolkit::prelude::ToolCtx;
 use plugin_toolkit::serde_json;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A temp directory removed on drop. Unique per process and per instance, so
@@ -163,16 +160,23 @@ pub(crate) fn isolated<R>(body: impl FnOnce() -> R) -> R {
     with_store(&Rc::new(RefCell::new(Store::default())), body)
 }
 
+/// Stores endpoint `name` with `routes` and its API key, as orca's config
+/// reconcile does.
+pub(crate) fn seed(name: &str, api_key: &str, routes: Vec<plugin_toolkit::prelude::Route>) {
+    crate::endpoint::endpoint_db::insert(&crate::endpoint::EndpointRow {
+        name: name.into(),
+        insecure: false,
+        routes: plugin_toolkit::prelude::Routes::from(routes),
+        enabled: true,
+    })
+    .unwrap();
+    plugin_toolkit::secrets::set(&format!("unraid.{name}.api_key"), api_key, None).unwrap();
+}
+
 /// Registers endpoint `name` with a single `lan_v4` route to `uri`.
 pub(crate) async fn register(name: &str, uri: &str) {
     let route = plugin_toolkit::prelude::route::parse_route(&format!("lan_v4={uri}")).unwrap();
-    let args = crate::endpoint::UnraidCreateArgs {
-        name: name.into(),
-        api_key: "k".into(),
-        insecure: false,
-        routes: vec![route],
-    };
-    crate::endpoint::unraid_create(args, &ctx()).await.unwrap();
+    seed(name, "k", vec![route]);
 }
 
 pub(crate) fn rt() -> tokio::runtime::Runtime {
@@ -180,10 +184,6 @@ pub(crate) fn rt() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .unwrap()
-}
-
-pub(crate) fn ctx() -> ToolCtx {
-    ToolCtx::new(Arc::new(OrcaConfig::under(Path::new("/tmp"))))
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@ trap 'rm -f "$live"' EXIT
 gql "$(jq -n --rawfile q "$here/introspection.graphql" '{query: $q, operationName: "IntrospectionQuery"}')" > "$live"
 
 if [ ! -f "$committed" ]; then
-  echo "no committed schema for Unraid $version; pull it with the unraid.schema tool (from, api_key, dir=schemas)" >&2
+  echo "no committed schema for Unraid $version; pull it with the host unit kind's schema action (from, api_key, dir=schemas)" >&2
   exit 2
 fi
 

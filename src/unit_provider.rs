@@ -1029,6 +1029,7 @@ fn update_actions() -> Vec<ActionDecl> {
         payload_schema: Some(schema_for!(RemovePayload)),
         response_schema: None,
     });
+    out.extend(crate::seams::container_actions());
     out
 }
 
@@ -1038,7 +1039,7 @@ impl UnitProvider for UnraidUnitProvider {
     }
 
     fn declarations(&self) -> Vec<KindDeclaration> {
-        vec![KindDeclaration {
+        let mut kinds = vec![KindDeclaration {
             kind: KIND.into(),
             backup_spec: None,
             verbs: vec![
@@ -1055,7 +1056,9 @@ impl UnitProvider for UnraidUnitProvider {
                     actions: vec![],
                 },
             ],
-        }]
+        }];
+        kinds.extend(crate::seams::declarations());
+        kinds
     }
 
     fn units(&self) -> BoxFuture<'_, Result<Vec<UnitDescriptor>>> {
@@ -1079,7 +1082,11 @@ impl UnitProvider for UnraidUnitProvider {
         Box::pin(async move {
             match args {
                 VerbArgs::List(a) => self.list(a).await,
+                VerbArgs::Detail(a) if a.id.kind != KIND => crate::seams::detail(a).await,
                 VerbArgs::Detail(a) => self.detail(a).await,
+                VerbArgs::Update(a) if crate::seams::handles_update(&a.id.kind, &a.action) => {
+                    crate::seams::update(a).await
+                }
                 VerbArgs::Update(a) => self.update(a).await,
                 VerbArgs::Delete(a) => self.delete(a).await,
                 VerbArgs::Create(_) => Err(anyhow::anyhow!(

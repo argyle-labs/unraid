@@ -1,14 +1,14 @@
-//! `unraid.vm.power` — start/stop/reboot/pause/resume a libvirt VM through the
+//! The `vm` unit kind's `power` action — start/stop/reboot/pause/resume a libvirt VM through the
 //! Unraid GraphQL `vm { ... }` mutations.
 //!
 //! Dry-run unless `execute: true`, with admin required for both (see
-//! [`crate::authz`]). The mutation documents live here, not in `queries/`,
-//! because every `queries/` operation auto-surfaces as an ungated tool.
+//! [`crate::authz`]).
 
+use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{Value, json};
 
-use crate::tools::surface_client;
+use crate::tools::endpoint_client;
 
 /// Actions and the `VmMutations` field each one calls.
 const ACTIONS: &[(&str, &str)] = &[
@@ -95,21 +95,13 @@ pub struct VmPowerOutput {
     pub executed: bool,
 }
 
-#[orca_tool(
-    id = "01a2924d-bf17-7d8a-be16-e3f8f2465f89",
-    domain = "unraid",
-    verb = "vm.power",
-    role = "admin",
-    execute_gated = false,
-    description = "Change a VM's power state. Dry-run unless `execute: true`; admin is required for both."
-)]
 pub(crate) async fn unraid_vm_power(
     args: UnraidVmPowerArgs,
-    ctx: &ToolCtx,
+    caller: Option<&CallerIdentity>,
 ) -> Result<VmPowerOutput> {
-    require_admin("unraid.vm.power", ctx)?;
+    verified_admin("unraid.vm.power", caller)?;
     let field = mutation_field(&args.action)?;
-    let client = surface_client(args.endpoint, None, None, None).await?;
+    let client = endpoint_client(args.endpoint).await?;
     let domains: Vec<(String, Option<String>)> = client
         .vms()
         .await?
@@ -221,7 +213,8 @@ mod tests {
                 execute: false,
             };
             let ctx = crate::authz::test_ctx(role);
-            let e = plugin_toolkit::reactor::block_on(unraid_vm_power(args, &ctx)).unwrap_err();
+            let e =
+                plugin_toolkit::reactor::block_on(unraid_vm_power(args, ctx.as_ref())).unwrap_err();
             assert!(e.to_string().contains("unraid.vm.power: "), "{e}");
         }
     }

@@ -1,4 +1,4 @@
-//! `unraid.host.settings.set` — change server identity and time settings
+//! The `host` unit kind's `settings` action — change server identity and time settings
 //! through the Unraid GraphQL API.
 //!
 //! Identity (`name`/`comment`/`sysModel`) can only change while the array is
@@ -6,14 +6,14 @@
 //! The identity mutation sets all three fields at once, so fields not given
 //! are filled from the current values rather than sent as null.
 //! Time settings (timezone, NTP) have no precondition. Dry-run by default,
-//! admin required for both (see [`crate::authz`]). Mutation documents stay
-//! out of `queries/`, where every operation auto-surfaces as an ungated tool.
+//! admin required for both (see [`crate::authz`]).
 
+use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{Map, Value, json};
 
 use crate::generated::v7_3_1::array_status::ArrayState;
-use crate::tools::surface_client;
+use crate::tools::endpoint_client;
 
 const IDENTITY_DOC: &str = "mutation SetIdentity($name: String!, $comment: String, $sysModel: String) \
      { updateServerIdentity(name: $name, comment: $comment, sysModel: $sysModel) { name comment } }";
@@ -236,21 +236,13 @@ pub(crate) fn partial_apply(
     })
 }
 
-#[orca_tool(
-    id = "01a2924d-bf14-7f35-b3cb-73ea19b1a6cd",
-    domain = "unraid",
-    verb = "host.settings.set",
-    role = "admin",
-    execute_gated = false,
-    description = "Change server identity and/or time settings. Dry-run unless `execute: true`; admin is required for both."
-)]
 pub(crate) async fn unraid_host_settings_set(
     args: UnraidHostSettingsSetArgs,
-    ctx: &ToolCtx,
+    caller: Option<&CallerIdentity>,
 ) -> Result<HostSettingsSetOutput> {
-    require_admin("unraid.host.settings.set", ctx)?;
+    verified_admin("unraid.host.settings.set", caller)?;
     let p = plan(&args)?;
-    let client = surface_client(args.endpoint, None, None, None).await?;
+    let client = endpoint_client(args.endpoint).await?;
     let mut blockers = Vec::new();
     let identity_vars = match &p.identity {
         Some(change) => {
@@ -319,8 +311,8 @@ mod tests {
             let mut a = args();
             a.time_zone = Some("UTC".into());
             let ctx = crate::authz::test_ctx(role);
-            let e =
-                plugin_toolkit::reactor::block_on(unraid_host_settings_set(a, &ctx)).unwrap_err();
+            let e = plugin_toolkit::reactor::block_on(unraid_host_settings_set(a, ctx.as_ref()))
+                .unwrap_err();
             assert!(e.to_string().contains("unraid.host.settings.set: "), "{e}");
         }
     }

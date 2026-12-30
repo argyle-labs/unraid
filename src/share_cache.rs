@@ -1,6 +1,6 @@
-//! `unraid.share.cache` — per-share cache tiering: `shareUseCache`,
+//! The `share_cache` unit kind's detail — per-share cache tiering: `shareUseCache`,
 //! `shareCachePool` and `shareFloor` — and the emhttp write path
-//! `unraid.share.update` uses to set them.
+//! the `share` kind's `placement` action uses to set them.
 //!
 //! The GraphQL `Share` type carries only a `cache` boolean and `floor`, with no
 //! cache mode or pool, and the API has no share mutation. Reads therefore come
@@ -403,16 +403,7 @@ pub(crate) fn list_in(ini: &Path, share: Option<&str>) -> Result<Vec<ShareCache>
     }
 }
 
-#[orca_tool(
-    id = "01a2924d-bf17-7ab0-9d92-e192784d3012",
-    domain = "unraid",
-    verb = "share.cache",
-    description = "Report each share's cache mode, pool and floor."
-)]
-async fn unraid_share_cache(
-    args: UnraidShareCacheArgs,
-    _ctx: &ToolCtx,
-) -> Result<ShareCacheOutput> {
+pub(crate) async fn unraid_share_cache(args: UnraidShareCacheArgs) -> Result<ShareCacheOutput> {
     Ok(ShareCacheOutput {
         shares: list_in(Path::new(SHARES_INI), args.share.as_deref())?,
     })

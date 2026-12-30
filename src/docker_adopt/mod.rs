@@ -1,4 +1,4 @@
-//! `unraid.docker.{status,set_icon,adopt}` — make containers on this Unraid
+//! The `docker` unit kind's detail and the `container` kind's `adopt` and `set_icon` actions — make containers on this Unraid
 //! host dockerMan-managed (not "3rd Party" in the Docker tab).
 //!
 //! The plugin runs on the Unraid host, so these verbs drive the local docker
@@ -13,11 +13,9 @@
 //! values are masked in everything returned. Both write orca's ownership
 //! labels and convert anonymous volumes to labeled ones ([`ownership`]).
 //!
-//! The mutating verbs set `execute_gated = false` and own their `execute`
-//! opt-in so the dry run can return the template, fidelity diff and step list
-//! rather than the central gate's generic plan. Opting out of the gate also
-//! opts out of its role check, so [`authorize_execute`] requires an admin
-//! caller identity before anything is applied.
+//! The mutating actions own their `execute` opt-in so the dry run can return
+//! the template, fidelity diff and step list; [`authorize_execute`] requires
+//! an admin caller identity before anything is applied.
 
 pub mod host;
 pub mod inspect;
@@ -1483,15 +1481,8 @@ pub fn container_status(
     }
 }
 
-#[orca_tool(
-    id = "01a2924d-bf1b-704e-b2c8-84ef05722357",
-    domain = "unraid",
-    verb = "docker.status",
-    description = "Per-container Unraid adoption state on this host: template, managed label, icon, autostart, docker volumes and orca ownership-label coverage, plus host-wide dangling and label-coverage counts."
-)]
-async fn unraid_docker_status(
+pub(crate) async fn unraid_docker_status(
     args: UnraidDockerStatusArgs,
-    _ctx: &ToolCtx,
 ) -> Result<DockerStatusOutput> {
     let base = icon_base(args.icon_base)?;
     let autostart = host::read_autostart();
@@ -1860,24 +1851,15 @@ pub fn set_icon_blockers(s: &Snapshot) -> Vec<String> {
     b
 }
 
-#[orca_tool(
-    id = "01a2924d-bf1b-73a9-938f-93b61dfb433b",
-    domain = "unraid",
-    verb = "docker.set_icon",
-    role = "admin",
-    execute_gated = false,
-    reaches = ["privileged.apply"],
-    description = "Point a dockerMan-managed container's template at an argyle-labs repo icon, give it orca's ownership labels and convert its anonymous volumes to labeled ones, rebuild it (keeping its running/stopped state and autostart) and refresh both icon caches. Refuses unless the patched template reproduces the live container; changes nothing when it already has all of that."
-)]
 pub(crate) async fn unraid_docker_set_icon(
     args: UnraidDockerSetIconArgs,
-    ctx: &ToolCtx,
+    caller: Option<&CallerIdentity>,
 ) -> Result<DockerChange> {
     const TOOL: &str = "unraid.docker.set_icon";
     validate_name("container name", &args.name)?;
     validate_name("repo", &args.repo)?;
     let base = icon_base(args.icon_base.clone())?;
-    let admin = authorize_execute(TOOL, ctx.relay_caller().as_ref());
+    let admin = authorize_execute(TOOL, caller);
     let is_admin = admin.is_ok();
     if args.execute {
         admin?;
@@ -2114,18 +2096,9 @@ pub struct UnraidDockerAdoptArgs {
     pub execute: bool,
 }
 
-#[orca_tool(
-    id = "01a2924d-bf1b-70e4-a075-0a1a1922c81a",
-    domain = "unraid",
-    verb = "docker.adopt",
-    role = "admin",
-    execute_gated = false,
-    reaches = ["privileged.apply"],
-    description = "Recreate a docker-run or compose container as an Unraid dockerMan container: write `my-<name>.xml`, prove dockerMan's rendered command reproduces the live container, rebuild through `rebuild_container`, then remove only what the container itself left behind. Refuses on any unexplained difference."
-)]
 pub(crate) async fn unraid_docker_adopt(
     args: UnraidDockerAdoptArgs,
-    ctx: &ToolCtx,
+    caller: Option<&CallerIdentity>,
 ) -> Result<DockerChange> {
     const TOOL: &str = "unraid.docker.adopt";
     validate_name("container name", &args.name)?;
@@ -2133,7 +2106,7 @@ pub(crate) async fn unraid_docker_adopt(
         validate_name("repo", r)?;
     }
     let base = icon_base(args.icon_base.clone())?;
-    let admin = authorize_execute(TOOL, ctx.relay_caller().as_ref());
+    let admin = authorize_execute(TOOL, caller);
     let is_admin = admin.is_ok();
     if args.execute {
         admin?;

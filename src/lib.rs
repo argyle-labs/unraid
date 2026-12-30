@@ -14,17 +14,6 @@ pub mod generated {
     include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 }
 
-/// Auto-generated orca tool surface — one `#[orca_tool]` per GraphQL operation,
-/// emitted by `build/surface.rs` from the codegen'd query modules. Query
-/// operations surface as read tools, mutations as `role = "admin"` tools; args
-/// carry the operation's `Variables` (plus endpoint/override selection) and the
-/// return is the typed `ResponseData`. Adding a `.graphql` file auto-surfaces a
-/// tool — nothing here is hand-written.
-#[allow(non_camel_case_types, clippy::all)]
-pub mod surface {
-    include!(concat!(env!("OUT_DIR"), "/unraid_surface.rs"));
-}
-
 #[cfg(test)]
 mod api_coverage;
 pub mod authz;
@@ -51,6 +40,7 @@ pub mod permissions;
 pub mod procfs;
 pub mod registration;
 pub mod schema_pull;
+pub mod seams;
 pub mod share_cache;
 pub mod share_placement;
 pub mod smb_share_write;
@@ -452,9 +442,6 @@ impl Client {
     }
 
     /// Run any generated [`GraphQLQuery`] and return its typed `ResponseData`.
-    /// This is the generic entry the auto-generated tool surface
-    /// (`build/surface.rs`) dispatches through; the hand-written methods above
-    /// are thin typed aliases over the same path.
     pub async fn query<Q>(&self, variables: Q::Variables) -> Result<Q::ResponseData, UnraidError>
     where
         Q: GraphQLQuery,
@@ -462,9 +449,7 @@ impl Client {
         self.run::<Q>(variables).await
     }
 
-    /// Send a hand-written GraphQL document and return its `data`. Used for
-    /// mutations kept out of `queries/`, where every operation auto-surfaces
-    /// as an ungated tool, so the execute-gated verb is the only entry point.
+    /// Send a hand-written GraphQL document and return its `data`.
     pub async fn mutate_raw(
         &self,
         document: &str,

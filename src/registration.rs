@@ -1,6 +1,6 @@
 //! Typed capability providers for the hybrid export.
 //!
-//! Besides its `unraid.` tool surface and the [`crate::topology::UnraidTopology`]
+//! Besides the [`crate::topology::UnraidTopology`]
 //! collector, unraid contributes two more typed domain facets plus one
 //! escape-hatch backend, all composed on the toolkit's `Plugin` builder (which
 //! emits the merged `backends()` payload and the single wire dispatch):
@@ -93,7 +93,7 @@ pub fn backup_backend_def() -> BackendDef {
 /// Escape-hatch dispatcher for the `unraid.__backup.*` bridge calls. Strips its
 /// own invoke-prefix and answers the bare op via [`crate::backup::dispatch`];
 /// returns `None` for anything else so the builder falls through to the next
-/// dispatcher (and ultimately the `#[orca_tool]` surface). The backup ops are
+/// dispatcher. The backup ops are
 /// synchronous file/tar work, so no reactor re-entry occurs here.
 pub fn backup_dispatcher(tool: &str, args: Value) -> Option<std::result::Result<Value, Value>> {
     let op = tool

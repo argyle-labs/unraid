@@ -1,4 +1,4 @@
-//! `unraid.mover.run` / `unraid.mover.status` — Unraid's mover.
+//! The `mover` unit kind's detail and the `host` kind's `mover` action — Unraid's mover.
 //!
 //! The mover is started the way the Main page's "Move" button does it: a
 //! `cmdStartMover` request to emhttp's `/update.htm`, sent as
@@ -9,6 +9,7 @@
 
 use std::path::Path;
 
+use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::prelude::*;
 
 use crate::docker_adopt::privileged::{self, PrivilegedOp};
@@ -73,13 +74,7 @@ pub(crate) fn status() -> Result<MoverStatus> {
 #[serde(rename_all = "camelCase")]
 pub struct UnraidMoverStatusArgs {}
 
-#[orca_tool(
-    id = "01a2924d-bf16-7b53-9dbc-efdb4580565d",
-    domain = "unraid",
-    verb = "mover.status",
-    description = "Whether the mover is running."
-)]
-async fn unraid_mover_status(_args: UnraidMoverStatusArgs, _ctx: &ToolCtx) -> Result<MoverStatus> {
+pub(crate) async fn unraid_mover_status(_args: UnraidMoverStatusArgs) -> Result<MoverStatus> {
     status()
 }
 
@@ -103,20 +98,11 @@ pub struct MoverRunOutput {
     pub executed: bool,
 }
 
-#[orca_tool(
-    id = "01a2924d-bf16-7a74-b370-51b61431c998",
-    domain = "unraid",
-    verb = "mover.run",
-    role = "admin",
-    execute_gated = false,
-    reaches = ["privileged.apply"],
-    description = "Start the mover. Poll `unraid.mover.status` until `active` is false."
-)]
 pub(crate) async fn unraid_mover_run(
     args: UnraidMoverRunArgs,
-    ctx: &ToolCtx,
+    caller: Option<&CallerIdentity>,
 ) -> Result<MoverRunOutput> {
-    require_admin("unraid.mover.run", ctx)?;
+    verified_admin("unraid.mover.run", caller)?;
     let already_active = status()?.active;
     let execute = !args.dry_run && !already_active;
     let applied = if execute {
@@ -191,7 +177,7 @@ mod tests {
         let ctx = crate::authz::test_ctx(Some("user"));
         let e = plugin_toolkit::reactor::block_on(unraid_mover_run(
             UnraidMoverRunArgs { dry_run: true },
-            &ctx,
+            ctx.as_ref(),
         ))
         .unwrap_err();
         assert!(e.to_string().contains("unraid.mover.run: "), "{e}");

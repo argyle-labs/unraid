@@ -1,4 +1,4 @@
-//! `unraid.vm.availability` — whether this host can run VMs right now, and if
+//! The `vm` unit kind's detail — whether this host can run VMs right now, and if
 //! not, which layer is missing and how to fix it.
 //!
 //! CPU virtualization flags and the VM Manager on/off state come from the
@@ -269,7 +269,7 @@ async fn api_view(endpoint: Option<String>) -> Result<ApiView> {
         return Ok(local_view());
     }
     let explicit = endpoint.is_some();
-    let client = crate::tools::surface_client(endpoint, None, None, None).await?;
+    let client = crate::tools::endpoint_client(endpoint).await?;
     let local = !explicit && crate::endpoint::is_loopback_url(client.endpoint());
     api_view_from(&client, local).await
 }
@@ -346,15 +346,8 @@ pub struct UnraidVmAvailabilityArgs {
     pub endpoint: Option<String>,
 }
 
-#[orca_tool(
-    id = "01a2924d-bf19-7c56-a3af-e13527a3ab8e",
-    domain = "unraid",
-    verb = "vm.availability",
-    description = "Report whether this host can run VMs, with remediation when it cannot."
-)]
-async fn unraid_vm_availability(
+pub(crate) async fn unraid_vm_availability(
     args: UnraidVmAvailabilityArgs,
-    _ctx: &ToolCtx,
 ) -> Result<VmAvailability> {
     availability(args.endpoint).await
 }

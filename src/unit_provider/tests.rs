@@ -392,7 +392,7 @@ fn delete_only_plans() {
 fn mutations_require_admin_dry_run_included() {
     let p = UnraidUnitProvider;
     for role in [Some("user"), None] {
-        let caller = crate::authz::test_ctx(role).caller();
+        let caller = crate::authz::test_ctx(role);
         let mut u = update(PLEX, "stop", Some(r#"{"dryRun":true}"#));
         u.caller = caller.clone();
         let e = plugin_toolkit::reactor::block_on(p.invoke(VerbArgs::Update(u))).unwrap_err();
@@ -420,7 +420,10 @@ fn declares_every_update_action() {
             "unpause",
             "restart",
             "autostart",
-            "remove"
+            "remove",
+            "adopt",
+            "set_icon",
+            "delete_definition"
         ]
     );
     assert!(d[0].verbs.iter().any(|v| v.verb == Verb::Delete));

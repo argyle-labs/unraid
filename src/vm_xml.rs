@@ -1,4 +1,4 @@
-//! `unraid.vm.xml` — export libvirt domain XML for backup.
+//! The `vm` unit kind's `xml` action — export libvirt domain XML for backup.
 //!
 //! VM definitions live in `libvirt.img`, outside the `unraid-config` backup,
 //! so this returns each definition with its checksum for orca to store.
@@ -11,6 +11,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::prelude::*;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, Writer, XmlVersion};
@@ -237,16 +238,11 @@ pub(crate) fn read_redacted_as_root(name: &str) -> Result<String> {
     Ok(plugin_toolkit::serde_json::to_string(&redact(&raw)?)?)
 }
 
-#[orca_tool(
-    id = "01a2924d-bf18-7cf9-96e8-1942e8cedc78",
-    domain = "unraid",
-    verb = "vm.xml",
-    role = "admin",
-    reaches = ["privileged.apply"],
-    description = "Export this machine's libvirt VM definitions with checksums. Read-only."
-)]
-pub(crate) async fn unraid_vm_xml(args: UnraidVmXmlArgs, ctx: &ToolCtx) -> Result<VmXmlOutput> {
-    require_admin("unraid.vm.xml", ctx)?;
+pub(crate) async fn unraid_vm_xml(
+    args: UnraidVmXmlArgs,
+    caller: Option<&CallerIdentity>,
+) -> Result<VmXmlOutput> {
+    verified_admin("unraid.vm.xml", caller)?;
     crate::vm_availability::require().await?;
     let mut vms = Vec::new();
     for (name, autostart) in select(QEMU_DIR, args.vm.as_deref())? {
@@ -447,7 +443,8 @@ mod tests {
         for role in [Some("user"), None] {
             let args = UnraidVmXmlArgs { vm: None };
             let ctx = crate::authz::test_ctx(role);
-            let e = plugin_toolkit::reactor::block_on(unraid_vm_xml(args, &ctx)).unwrap_err();
+            let e =
+                plugin_toolkit::reactor::block_on(unraid_vm_xml(args, ctx.as_ref())).unwrap_err();
             assert!(e.to_string().contains("unraid.vm.xml: "), "{e}");
         }
     }

@@ -1,4 +1,4 @@
-//! `unraid.smb.share.set` — set a user share's SMB security and user lists.
+//! The `share` unit kind's `smb` action — set a user share's SMB security and user lists.
 //!
 //! An SMB share lives in two places that must agree:
 //! `/boot/config/shares/<name>.cfg` (persistent intent) and the live `[<name>]` section of `/etc/samba/smb-shares.conf`. [`apply_in`] writes
@@ -17,6 +17,7 @@
 use std::future::Future;
 use std::path::Path;
 
+use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::prelude::*;
 
 use crate::docker_adopt::host;
@@ -380,20 +381,11 @@ pub(crate) fn plan_in(
     Ok((req, op))
 }
 
-#[orca_tool(
-    id = "01a2924d-bf19-7fc6-958b-ea181bf47ccd",
-    domain = "unraid",
-    verb = "smb.share.set",
-    role = "admin",
-    execute_gated = false,
-    reaches = ["privileged.apply"],
-    description = "Set an SMB share's security and user lists. Dry-run unless `execute: true`; admin is required for both."
-)]
 pub(crate) async fn unraid_smb_share_set(
     args: UnraidSmbShareSetArgs,
-    ctx: &ToolCtx,
+    caller: Option<&CallerIdentity>,
 ) -> Result<SmbShareSetOutput> {
-    require_admin("unraid.smb.share.set", ctx)?;
+    verified_admin("unraid.smb.share.set", caller)?;
     let (req, op) = plan_in(Path::new(SHARES_CONF), &args)?;
     let applied = if args.execute {
         let runner =
@@ -701,8 +693,8 @@ mod tests {
                 execute: false,
             };
             let ctx = crate::authz::test_ctx(role);
-            let e =
-                plugin_toolkit::reactor::block_on(unraid_smb_share_set(args, &ctx)).unwrap_err();
+            let e = plugin_toolkit::reactor::block_on(unraid_smb_share_set(args, ctx.as_ref()))
+                .unwrap_err();
             assert!(e.to_string().contains("unraid.smb.share.set: "), "{e}");
         }
     }

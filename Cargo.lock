@@ -2796,16 +2796,12 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 name = "unraid"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "orca-plugin-toolkit",
  "orca-plugin-toolkit-build",
- "prettyplease",
  "quick-xml",
- "quote",
  "rustix",
  "rustls",
  "sha2",
- "syn 2.0.119",
  "tempfile",
  "tokio",
  "wiremock",

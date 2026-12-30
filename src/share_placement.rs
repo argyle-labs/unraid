@@ -1,4 +1,4 @@
-//! `unraid.share.detail` / `unraid.share.update` — a user share's storage
+//! The `share` unit kind's detail and `placement` action — a user share's storage
 //! placement as Unraid 7's Share settings page shows it: primary storage,
 //! secondary storage and mover action, with the bytes the share holds on each
 //! pool and on the array.
@@ -28,6 +28,7 @@ use std::fs::DirEntry;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::prelude::*;
 
 use crate::docker_adopt::privileged::{self, PrivilegedOp};
@@ -485,13 +486,7 @@ pub struct UnraidShareDetailArgs {
     pub share: String,
 }
 
-#[orca_tool(
-    id = "01a2924d-bf16-7138-8644-7369e3b414b3",
-    domain = "unraid",
-    verb = "share.detail",
-    description = "A share's primary and secondary storage, mover action, and the bytes it holds on each pool and on the array."
-)]
-async fn unraid_share_detail(args: UnraidShareDetailArgs, _ctx: &ToolCtx) -> Result<ShareDetail> {
+pub(crate) async fn unraid_share_detail(args: UnraidShareDetailArgs) -> Result<ShareDetail> {
     let share = args.share.clone();
     off_reactor(&share, move || detail_in(&live(), &args.share)).await
 }
@@ -703,20 +698,11 @@ fn plan_in(host: &Host, args: &UnraidShareUpdateArgs, mover_active: bool) -> Res
     })
 }
 
-#[orca_tool(
-    id = "01a2924d-bf16-7428-bd15-e4ed932fa205",
-    domain = "unraid",
-    verb = "share.update",
-    role = "admin",
-    execute_gated = false,
-    reaches = ["privileged.apply"],
-    description = "Set a share's primary storage, secondary storage and mover action, live through emhttp. Refused with a plan when files would be left behind."
-)]
 pub(crate) async fn unraid_share_update(
     args: UnraidShareUpdateArgs,
-    ctx: &ToolCtx,
+    caller: Option<&CallerIdentity>,
 ) -> Result<ShareUpdateOutput> {
-    require_admin("unraid.share.update", ctx)?;
+    verified_admin("unraid.share.update", caller)?;
     let a = args.clone();
     let p = off_reactor(&args.share, move || {
         plan_in(&live(), &a, crate::mover::status()?.active)
@@ -1226,7 +1212,7 @@ cachePool2=\"\"
             let ctx = crate::authz::test_ctx(role);
             let e = plugin_toolkit::reactor::block_on(unraid_share_update(
                 update(ARRAY, NONE, NONE),
-                &ctx,
+                ctx.as_ref(),
             ))
             .unwrap_err();
             assert!(e.to_string().contains("unraid.share.update: "), "{e}");

@@ -1,8 +1,9 @@
+use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::prelude::*;
 
 use crate::Client;
 use crate::endpoint;
-use crate::tools::surface_endpoint;
+use crate::tools::endpoint_row;
 use crate::unit_provider::{ContainerDeleteOutput, container_delete_with, endpoint_protected};
 
 #[orca_struct(args)]
@@ -25,20 +26,12 @@ pub struct UnraidDockerContainerDeleteArgs {
     pub endpoint: Option<String>,
 }
 
-#[orca_tool(
-    id = "01a2924d-bf19-775c-9a5f-b34fe5163a17",
-    domain = "unraid",
-    verb = "docker.container.delete",
-    role = "admin",
-    execute_gated = false,
-    description = "Delete an Unraid-managed container. Refuses a running or protected container unless `force`, which stops it first. `dryRun: true` runs the same checks and only reports; admin is required for both."
-)]
 pub(crate) async fn unraid_docker_container_delete(
     args: UnraidDockerContainerDeleteArgs,
-    ctx: &ToolCtx,
+    caller: Option<&CallerIdentity>,
 ) -> Result<ContainerDeleteOutput> {
-    require_admin("unraid.docker.container.delete", ctx)?;
-    let row = surface_endpoint(args.endpoint)?;
+    verified_admin("unraid.docker.container.delete", caller)?;
+    let row = endpoint_row(args.endpoint)?;
     let protected = endpoint_protected(&row.name)?;
     let client = Client::new(endpoint::resolve_config(&row).await?);
     container_delete_with(
@@ -66,8 +59,11 @@ mod tests {
                 endpoint: None,
             };
             let ctx = crate::authz::test_ctx(role);
-            let e = plugin_toolkit::reactor::block_on(unraid_docker_container_delete(args, &ctx))
-                .unwrap_err();
+            let e = plugin_toolkit::reactor::block_on(unraid_docker_container_delete(
+                args,
+                ctx.as_ref(),
+            ))
+            .unwrap_err();
             assert!(
                 e.to_string().contains("unraid.docker.container.delete: "),
                 "{e}"

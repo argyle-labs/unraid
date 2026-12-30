@@ -309,33 +309,6 @@ fn selected_leaves(doc: &str) -> Vec<String> {
     out
 }
 
-include!(concat!(env!("OUT_DIR"), "/unraid_surface_text.rs"));
-
-#[test]
-fn every_mutation_tool_is_admin() {
-    let surface = SURFACE_SOURCE;
-    let attrs: Vec<&str> = surface
-        .lines()
-        .filter(|l| l.starts_with("#[orca_tool("))
-        .collect();
-    for attr in &attrs {
-        assert!(!attr.contains("data_mutation = true"), "{attr}");
-    }
-    for (stem, doc) in query_docs() {
-        if operation(&doc).0 != "mutation" {
-            continue;
-        }
-        let verb = format!("verb = \"{stem}\"");
-        let Some(attr) = attrs.iter().find(|a| a.contains(&verb)) else {
-            continue;
-        };
-        assert!(
-            attr.contains("role = \"admin\"") && !attr.contains("data_mutation = true"),
-            "{attr}"
-        );
-    }
-}
-
 #[test]
 fn no_operation_selects_a_secret_leaf() {
     for (stem, doc) in query_docs() {
@@ -346,12 +319,6 @@ fn no_operation_selects_a_secret_leaf() {
             );
         }
     }
-}
-
-#[test]
-fn install_plugin_is_not_surfaced() {
-    let surface = SURFACE_SOURCE;
-    assert!(!surface.contains("verb = \"install_plugin\""));
 }
 
 #[test]
@@ -377,46 +344,19 @@ fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 #[test]
-fn every_hand_written_write_tool_is_admin() {
-    const WRITE_VERBS: &[&str] = &["create", "update", "delete", "set", "adopt"];
+fn no_source_registers_a_tool() {
     let mut files = Vec::new();
     rust_sources(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
         &mut files,
     );
-    let mut seen = 0;
+    assert!(!files.is_empty());
     for path in files {
         let src = std::fs::read_to_string(&path).unwrap();
-        let mut rest = src.as_str();
-        while let Some(at) = rest.find("\n#[orca_tool(") {
-            let attr_start = &rest[at + 1..];
-            let end = attr_start.find(")]").unwrap();
-            let attr: String = attr_start[..end]
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            rest = &attr_start[end..];
-            seen += 1;
-            assert!(
-                !attr.replace(' ', "").contains("data_mutation=true"),
-                "{}: {attr}",
-                path.display()
-            );
-            let verb = attr
-                .split("verb = \"")
-                .nth(1)
-                .and_then(|v| v.split('"').next())
-                .unwrap_or_default();
-            let last = verb.rsplit('.').next().unwrap_or_default();
-            let writes = WRITE_VERBS.iter().any(|w| last.starts_with(w));
-            if writes {
-                assert!(
-                    attr.contains("role = \"admin\""),
-                    "{}: {attr}",
-                    path.display()
-                );
-            }
-        }
+        assert!(
+            !src.contains("\n#[orca_tool(") && !src.contains("\n#[endpoint_tool("),
+            "{} registers a tool; expose it through a seam",
+            path.display()
+        );
     }
-    assert!(seen > 0);
 }

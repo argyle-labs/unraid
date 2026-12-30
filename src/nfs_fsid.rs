@@ -1,4 +1,4 @@
-//! `unraid.nfs.fsids` — NFS fsid uniqueness, read-only.
+//! The `nfs` unit kind's detail — NFS fsid uniqueness, read-only.
 //!
 //! Unraid derives a user share's fsid from its name, so two servers with the
 //! same share names serve the same fsids and a client mounting both gets
@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::prelude::*;
 
 use plugin_toolkit::{hash, secrets};
@@ -230,8 +231,8 @@ pub(crate) fn install_secret_in(
     Ok(value)
 }
 
-pub(crate) fn shows_clients(ctx: &ToolCtx) -> bool {
-    ctx.relay_caller().is_some_and(|c| c.satisfies("user"))
+pub(crate) fn shows_clients(caller: Option<&CallerIdentity>) -> bool {
+    caller.is_some_and(|c| c.satisfies("user"))
 }
 
 /// An `rmtab` line, `client:path:0xcount`, split from the right so an IPv6
@@ -388,16 +389,12 @@ pub(crate) fn report_in(p: &Paths, secret: &str, show_clients: bool) -> Result<F
 #[serde(rename_all = "camelCase")]
 pub struct UnraidNfsFsidsArgs {}
 
-#[orca_tool(
-    id = "01a2924d-bf14-7d68-acef-9c62e97d0927",
-    domain = "unraid",
-    verb = "nfs.fsids",
-    role = "read",
-    description = "Report this host's NFS fsids, duplicates among them, the planned fsid for each user share, and which clients hold mounts. The serverKey secret is read once per plugin process, so planned fsids stay stable; a rotated secret takes effect on plugin restart."
-)]
-async fn unraid_nfs_fsids(_args: UnraidNfsFsidsArgs, ctx: &ToolCtx) -> Result<FsidReport> {
+pub(crate) async fn unraid_nfs_fsids(
+    _args: UnraidNfsFsidsArgs,
+    caller: Option<&CallerIdentity>,
+) -> Result<FsidReport> {
     let secret = install_secret()?;
-    let show = shows_clients(ctx);
+    let show = shows_clients(caller);
     tokio::task::spawn_blocking(move || report_in(&Paths::live(), &secret, show)).await?
 }
 
@@ -758,15 +755,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_is_registered_with_read_role() {
-        let tool = plugin_toolkit::tool_registry::registered_tools()
-            .iter()
-            .find(|t| t.name() == "unraid.nfs.fsids");
-        assert_eq!(tool.map(|t| t.required_role()), Some("read"));
-        assert!(!tool.is_some_and(|t| t.data_mutation()));
-    }
-
-    #[test]
     fn read_callers_get_counts_and_users_get_clients() {
         let f = fake("10.0.0.17:/mnt/user/pbs:0x00000001\n");
         let pbs = |show| {
@@ -782,12 +770,11 @@ mod tests {
         assert_eq!(shown.mounted_by, vec!["10.0.0.17"]);
         assert_eq!(shown.mount_count, 1);
         let ctx = |r| crate::authz::test_ctx(r);
-        assert!(!shows_clients(&ctx(Some("read"))));
-        assert!(!shows_clients(&ctx(None)));
-        assert!(shows_clients(&ctx(Some("user"))));
-        assert!(shows_clients(&ctx(Some("admin"))));
-        assert!(shows_clients(&ctx(Some("super-admin"))));
-        assert!(shows_clients(&ctx(Some("member"))));
-        assert!(!shows_clients(&crate::authz::relayed_host_admin_ctx()));
+        assert!(!shows_clients(ctx(Some("read")).as_ref()));
+        assert!(!shows_clients(ctx(None).as_ref()));
+        assert!(shows_clients(ctx(Some("user")).as_ref()));
+        assert!(shows_clients(ctx(Some("admin")).as_ref()));
+        assert!(shows_clients(ctx(Some("super-admin")).as_ref()));
+        assert!(shows_clients(ctx(Some("member")).as_ref()));
     }
 }

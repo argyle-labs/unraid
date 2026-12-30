@@ -1224,40 +1224,6 @@ fn names_are_validated() {
     }
 }
 
-#[test]
-fn tools_are_registered_with_their_own_execute_opt_in() {
-    use plugin_toolkit::tool_registry::{INVENTORY_DISPATCHER, registered_tools};
-    let tool = |n: &str| registered_tools().iter().find(|t| t.name() == n);
-    for n in [
-        "unraid.docker.status",
-        "unraid.docker.set_icon",
-        "unraid.docker.adopt",
-    ] {
-        assert!(tool(n).is_some(), "{n} not registered");
-    }
-    assert_eq!(
-        tool("unraid.docker.status").map(|t| t.required_role()),
-        Some("any")
-    );
-    let defs: Vec<plugin_toolkit::abi::ToolDef> = plugin_toolkit::serde_json::from_str(
-        &plugin_toolkit::tool_manifest::manifest_for(&INVENTORY_DISPATCHER, "unraid.").unwrap(),
-    )
-    .unwrap();
-    for n in ["unraid.docker.set_icon", "unraid.docker.adopt"] {
-        let t = tool(n).unwrap();
-        assert_eq!(t.required_role(), "admin");
-        assert!(!t.execute_gated(), "{n} must own its execute flag");
-        let def = defs.iter().find(|d| d.name == n).unwrap();
-        assert!(
-            def.input_schema
-                .get("properties")
-                .and_then(|p| p.get("execute"))
-                .is_some_and(|e| e.is_object()),
-            "{n}"
-        );
-    }
-}
-
 // ── ownership labels and anonymous volumes ──────────────────────────────────
 
 const ANON: &str = "0f3a5c0e9b7d4e21a6c8b2f1d3e5a7c9b1d3f5e7a9c1b3d5f7e9a1c3b5d7f9e1";

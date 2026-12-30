@@ -1,4 +1,4 @@
-//! `unraid.vm.autostart` — turn a libvirt VM's autostart on or off.
+//! The `vm` unit kind's `autostart` action — turn a libvirt VM's autostart on or off.
 //!
 //! The Unraid GraphQL API has no autostart mutation, so this runs
 //! `virsh autostart`, which updates libvirtd's in-memory state as well as the
@@ -9,6 +9,7 @@
 
 use std::future::Future;
 
+use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::prelude::*;
 
 use crate::docker_adopt::host;
@@ -136,20 +137,11 @@ pub struct VmAutostartOutput {
     pub executed: bool,
 }
 
-#[orca_tool(
-    id = "01a2924d-bf17-7bb7-a6f4-20cee07e9fc4",
-    domain = "unraid",
-    verb = "vm.autostart",
-    role = "admin",
-    execute_gated = false,
-    reaches = ["privileged.apply"],
-    description = "Set a VM's autostart flag on this machine (local virsh). Dry-run unless `execute: true`; admin is required for both."
-)]
 pub(crate) async fn unraid_vm_autostart(
     args: UnraidVmAutostartArgs,
-    ctx: &ToolCtx,
+    caller: Option<&CallerIdentity>,
 ) -> Result<VmAutostartOutput> {
-    require_admin("unraid.vm.autostart", ctx)?;
+    verified_admin("unraid.vm.autostart", caller)?;
     crate::vm_availability::require().await?;
     let change = plan(&run_virsh, &args.vm, args.enabled).await?;
     if args.execute && change != Change::NoOp {
@@ -316,7 +308,7 @@ mod tests {
                 execute: false,
             };
             let ctx = crate::authz::test_ctx(role);
-            let e = block(unraid_vm_autostart(args, &ctx)).unwrap_err();
+            let e = block(unraid_vm_autostart(args, ctx.as_ref())).unwrap_err();
             assert!(e.to_string().contains("unraid.vm.autostart: "), "{e}");
         }
     }

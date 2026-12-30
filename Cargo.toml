@@ -18,8 +18,7 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 # The orca plugin entrypoint orca spawns and drives over the socket. `main.rs`
-# is the toolkit's `serve_tool_plugin!` hybrid arm (tool surface + topology
-# backend).
+# composes the plugin's typed seams on the toolkit `Plugin` builder.
 [[bin]]
 name = "unraid"
 path = "src/main.rs"
@@ -36,7 +35,7 @@ path = "src/main.rs"
 # The main dependency. Every external crate the plugin needs (serde, serde_json,
 # schemars, clap, graphql_client, sha2, thiserror, anyhow, tracing, tokio, …) is
 # reached through `plugin_toolkit::*` / its prelude, injected by
-# `#[plugin_struct]` / `#[orca_tool]`, or rewritten into the generated GraphQL
+# `#[orca_struct]`, or rewritten into the generated GraphQL
 # module by the build-time codegen. The plugin source names no external crate.
 # This is a subprocess `[[bin]]` plugin that talks to the orca daemon over its
 # Unix socket via `serve_tool_plugin!` from plugin-toolkit — no FFI/cdylib.
@@ -71,16 +70,6 @@ rustls   = "0.23"
 
 [build-dependencies]
 plugin-toolkit-build = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit-build" }
-
-# Prototype GraphQL→orca-surface generator (build/surface.rs). Walks the emitted
-# query modules, pairs each operation via its `OPERATION_NAME`/`QUERY` consts,
-# anchors JsonSchema/Deserialize on the operation types, and emits one
-# `#[orca_tool]` per operation. The GraphQL analogue of proxmox's OpenAPI surface
-# pass; lifts into plugin-toolkit-build once proven.
-syn          = { version = "2", features = ["full", "extra-traits", "parsing", "printing"] }
-quote        = "1"
-prettyplease = "0.2"
-anyhow       = "1"
 
 # Match orca's workspace lint floor: discarding a Result/Option via
 # `let _ = ...` was a load-bearing past incident, so keep it a hard error here

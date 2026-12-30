@@ -1,4 +1,4 @@
-//! The root-only half of the `unraid.docker.*` verbs.
+//! The root-only half of the docker adoption actions.
 //!
 //! On Unraid the plugin runs as the unprivileged `orca` user (in the `docker`
 //! group), which cannot write `/boot` templates or the autostart file, or run
