@@ -1,12 +1,3 @@
-//! Local, read-only probe of the Unraid VM stack, turning "failed to connect to
-//! the hypervisor" into the layer that is missing and what fixes it.
-//!
-//! Unraid keeps `/etc/libvirt` on a loop-mounted `libvirt.img` that only exists
-//! while VM Manager is enabled, and `libvirtd` starts only after that mount.
-//! The "VM Manager is off" state is already reported by `vm-manager` in
-//! [`crate::checks`], so this check emits nothing for it and reports only the
-//! daemon layer beneath an enabled VM Manager.
-
 use std::fs;
 use std::path::Path;
 
@@ -17,17 +8,10 @@ use crate::procfs::read_mounts;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LibvirtStack {
-    Running {
-        pid: u32,
-    },
-    /// `/etc/libvirt` is not mounted: VM Manager is off or its image is missing.
+    Running { pid: u32 },
     ImageNotMounted,
-    /// Image mounted, but no libvirtd pid file.
     DaemonStopped,
-    /// Pid file names a pid that is gone or is no longer libvirtd.
-    StalePid {
-        pid: u32,
-    },
+    StalePid { pid: u32 },
 }
 
 pub(crate) fn probe(proc_root: &str, run_dir: &str) -> LibvirtStack {

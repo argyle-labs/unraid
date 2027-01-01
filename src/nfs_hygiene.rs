@@ -1,12 +1,3 @@
-//! Read-only NFS export hygiene from the live `/etc/exports` table, covering
-//! every export (user shares, disks, pools), not only `/mnt/user`.
-//!
-//! Defects this host can see on its own:
-//! - `all_squash` maps every client uid to `anonuid`, so a client that must own
-//!   its files (PBS chowns datastore chunks to `backup`) fails with EPERM.
-//! - a duplicated or missing fsid. Uniqueness across servers is fleet-level, so
-//!   the fsids are listed for orca to compare.
-
 use std::collections::BTreeMap;
 use std::fs;
 
@@ -18,14 +9,10 @@ use crate::checks::finding;
 pub(crate) struct Export {
     pub path: String,
     pub fsid: Option<String>,
-    /// Union of the default group and every per-client option group.
     pub options: Vec<String>,
-    /// Clients whose effective options include `all_squash`.
     pub squashed_clients: Vec<String>,
 }
 
-/// One `/etc/exports` line: path (quoted or bare), an optional `-defaults`
-/// group, then `client(opts)` groups. `None` for comments and blanks.
 pub(crate) fn parse_line(line: &str) -> Option<Export> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -112,8 +99,6 @@ pub(crate) fn check(exports_path: &str) -> Vec<Finding> {
     });
 
     let mut by_fsid: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    // shfs (FUSE) has no stable device number, so a user-share export needs an
-    // explicit fsid; disk and pool exports get one derived from their device.
     let (mut no_fsid_fuse, mut no_fsid_dev) = (Vec::new(), Vec::new());
     for e in &entries {
         match e.fsid.as_deref() {
@@ -194,7 +179,7 @@ mod tests {
     }
 
     fn by_id<'a>(f: &'a [Finding], id: &str) -> &'a Finding {
-        f.iter().find(|f| f.id == id).unwrap()
+        f.iter().find(|f| crate::checks::id(f) == id).unwrap()
     }
 
     #[test]

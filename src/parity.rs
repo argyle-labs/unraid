@@ -1,11 +1,3 @@
-//! Read-only detection of a parity check or resync competing with share I/O.
-//!
-//! A running parity check on a host with no I/O headroom drives load past the
-//! core count and starves SMB/NFS, so client write errors and aborted
-//! post-processing during it are a symptom, not independent faults. Reads
-//! Unraid's `mdResync*` keys from `/proc/mdstat`, plus `/proc/loadavg` and
-//! `/proc/cpuinfo`; no subprocesses.
-
 use std::fs;
 use std::path::Path;
 
@@ -16,13 +8,11 @@ use crate::checks::finding;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Resync {
     Idle,
-    /// `mdResync > 0`: an operation is running.
     Running {
         action: String,
         pos: u64,
         total: u64,
     },
-    /// `mdResync == 0` with a nonzero position: started, then paused.
     Paused {
         action: String,
         pos: u64,
@@ -30,8 +20,6 @@ pub(crate) enum Resync {
     },
 }
 
-/// Classify Unraid's `/proc/mdstat`. `mdResyncAction` outlives the operation,
-/// so it never decides activity on its own.
 pub(crate) fn parse_mdstat(text: &str) -> Resync {
     let get = |k: &str| {
         text.lines()
@@ -73,8 +61,6 @@ pub(crate) fn check(proc_root: &str) -> Vec<Finding> {
     let root = Path::new(proc_root);
     let read = |name: &str| fs::read_to_string(root.join(name)).unwrap_or_default();
     let id = "parity-io-starvation";
-    // A missing mdstat means no md driver, so no array to check; any other
-    // read failure leaves parity state unknown.
     let mdstat = match fs::read_to_string(root.join("mdstat")) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -201,22 +187,22 @@ mod tests {
         let f = check(r.str());
         assert_eq!(f[0].severity, Severity::Warn);
         assert_eq!(
-            f[0].title,
+            f[0].cause,
             "Parity check running while load is above the core count"
         );
         assert!(f[0].detail.contains("'check P' at 25.0%"));
-        assert!(f[0].repair.is_none());
+        assert!(f[0].remediation.is_empty());
     }
 
     #[test]
     fn light_check_is_info_paused_is_info_idle_is_ok() {
         let r = fake(RUNNING, "1.50 1.00 1.00 1/200 1\n");
-        assert_eq!(check(r.str())[0].title, "Parity check running");
+        assert_eq!(check(r.str())[0].cause, "Parity check running");
         r.write("mdstat", PAUSED)
             .write("loadavg", "24.0 1 1 1/1 1\n");
         let p = check(r.str());
         assert_eq!(p[0].severity, Severity::Info);
-        assert_eq!(p[0].title, "Parity check paused");
+        assert_eq!(p[0].cause, "Parity check paused");
         r.write("mdstat", IDLE);
         assert_eq!(check(r.str())[0].severity, Severity::Ok);
     }
@@ -232,6 +218,6 @@ mod tests {
         r.mkdir("mdstat");
         let f = check(r.str());
         assert_eq!(f[0].severity, Severity::Info);
-        assert_eq!(f[0].title, "Parity state unreadable");
+        assert_eq!(f[0].cause, "Parity state unreadable");
     }
 }

@@ -1,22 +1,11 @@
-//! unraid as a core `ups` capability provider.
-//!
-//! Implements the three [`plugin_toolkit::contract::ups`] ops over the Unraid
-//! GraphQL API — `upsDevices` (state), `upsConfiguration` (config_get), and the
-//! `configureUps` mutation (config_set). This is the *other* provider of the
-//! core UPS capability: on an Unraid host the native apcupsd is managed in place
-//! through the API, rather than by writing NUT files. Same `ups.*` surface as
-//! the nut provider — one capability, different pathways.
-
 use plugin_toolkit::contract::ups::{UpsConfig, UpsConfigOutcome, UpsQueryArgs, UpsState};
 
-use crate::endpoint::{endpoint_db, resolve_config};
 use crate::generated::v7_3_1::configure_ups::{UPSConfigInput, UPSKillPower};
+use crate::instance::{self, resolve_config};
 use crate::{Client, PROVIDER};
 
-/// First enabled endpoint's client, or `None` when none is registered (not on
-/// the peer / not configured). UPS management is host-local to the Unraid box.
 async fn first_client() -> Result<Option<Client>, String> {
-    let Some(row) = endpoint_db::list()
+    let Some(row) = instance::all()
         .ok()
         .and_then(|rows| rows.into_iter().find(|e| e.enabled))
     else {
@@ -26,7 +15,6 @@ async fn first_client() -> Result<Option<Client>, String> {
     Ok(Some(Client::new(cfg)))
 }
 
-/// `state` op — live UPS readings via `upsDevices`.
 pub async fn state_typed(args: UpsQueryArgs) -> Result<Vec<UpsState>, String> {
     let Some(client) = first_client().await? else {
         return Ok(Vec::new());
@@ -63,7 +51,6 @@ pub async fn state_typed(args: UpsQueryArgs) -> Result<Vec<UpsState>, String> {
     Ok(states)
 }
 
-/// `config_get` op — apcupsd thresholds + kill-power via `upsConfiguration`.
 pub async fn config_get_typed(args: UpsQueryArgs) -> Result<Vec<UpsConfig>, String> {
     let Some(client) = first_client().await? else {
         return Ok(Vec::new());
@@ -80,7 +67,6 @@ pub async fn config_get_typed(args: UpsQueryArgs) -> Result<Vec<UpsConfig>, Stri
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "default".to_string()),
         battery_level: c.battery_level,
-        // Unraid reports these in its native minutes/seconds; orca carries ms.
         low_runtime_ms: c.minutes.map(|m| m * 60_000),
         on_battery_timeout_ms: c.timeout.map(|s| s * 1000),
         kill_power: c.kill_ups.map(|k| k.eq_ignore_ascii_case("yes")),
@@ -89,16 +75,10 @@ pub async fn config_get_typed(args: UpsQueryArgs) -> Result<Vec<UpsConfig>, Stri
     Ok(vec![cfg])
 }
 
-/// `config_set` op — apply thresholds / kill-power via the `configureUps`
-/// mutation. Only the fields present in the incoming config are sent; the rest
-/// are left `None` so Unraid preserves them.
 pub async fn config_set_typed(cfg: UpsConfig) -> Result<UpsConfigOutcome, String> {
     let Some(client) = first_client().await? else {
         return Err("no Unraid endpoint registered (not on the peer?)".to_string());
     };
-    // `UPSConfigInput` fields (`minutes`, `timeout`) are Unraid's own API units,
-    // NOT orca units — orca carries ms and we convert to Unraid's native
-    // minutes/seconds here at the API boundary (the edge).
     let input = UPSConfigInput {
         service: None,
         ups_cable: None,

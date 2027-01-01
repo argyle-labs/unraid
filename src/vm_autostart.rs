@@ -1,12 +1,3 @@
-//! `unraid.vm.autostart` — turn a libvirt VM's autostart on or off.
-//!
-//! The Unraid GraphQL API has no autostart mutation, so this runs
-//! `virsh autostart`, which updates libvirtd's in-memory state as well as the
-//! `autostart/` link. The state is read over libvirt's read-only socket; the
-//! change runs as root through the privileged seam as
-//! [`PrivilegedOp::SetVmAutostart`]. Dry-run by default, admin required for
-//! both (see [`crate::authz`]).
-
 use std::future::Future;
 
 use plugin_toolkit::prelude::*;
@@ -14,7 +5,6 @@ use plugin_toolkit::prelude::*;
 use crate::docker_adopt::host;
 use crate::docker_adopt::privileged::{self, PrivilegedOp};
 
-/// libvirt's official CLI; the C API would mean linking libvirt.
 pub(crate) const VIRSH: &str = "/usr/bin/virsh";
 
 const MAX_VM_NAME: usize = 128;
@@ -31,10 +21,6 @@ fn is_uuid_shaped(s: &str) -> bool {
     hex.len() == 32 && hex.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// VM names become file names and virsh arguments: reject separators,
-/// traversal, control characters and overlong names. virsh resolves
-/// `--domain` as an id, then a uuid, before a name, so all-digit and
-/// uuid-shaped names could select a different domain.
 pub(crate) fn validate_vm_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.bytes().all(|b| b.is_ascii_digit())
@@ -50,7 +36,6 @@ pub(crate) fn validate_vm_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The `Autostart:` field of `virsh dominfo`.
 pub(crate) fn parse_autostart(dominfo: &str) -> Result<bool> {
     let value = dominfo
         .lines()
@@ -84,7 +69,6 @@ where
     })
 }
 
-/// Re-reads the state and applies it; run as root.
 pub(crate) async fn set<F, Fut>(virsh: &F, name: &str, enabled: bool) -> Result<Change>
 where
     F: Fn(Vec<String>) -> Fut,
@@ -106,8 +90,7 @@ pub(crate) async fn run_virsh(args: Vec<String>) -> Result<String> {
     host::run(VIRSH, &args).await
 }
 
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(args, rename_all = "camelCase")]
 pub struct UnraidVmAutostartArgs {
     #[orca(description = "Exact VM name (the libvirt domain name).")]
     #[arg(long)]
@@ -115,14 +98,9 @@ pub struct UnraidVmAutostartArgs {
     #[orca(description = "Desired autostart state.")]
     #[arg(long)]
     pub enabled: bool,
-    #[orca(description = "Apply the change. Without it the call only reports what it would do.")]
-    #[arg(long, default_value_t = false)]
-    #[serde(default)]
-    pub execute: bool,
 }
 
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase")]
 pub struct VmAutostartOutput {
     #[orca(description = "The VM's name.")]
     pub vm: String,
@@ -136,14 +114,13 @@ pub struct VmAutostartOutput {
     pub executed: bool,
 }
 
-#[orca_tool(
+#[orca::tool(
     id = "01a2924d-bf17-7bb7-a6f4-20cee07e9fc4",
     domain = "unraid",
     verb = "vm.autostart",
     role = "admin",
-    execute_gated = false,
     reaches = ["privileged.apply"],
-    description = "Set a VM's autostart flag on this machine (local virsh). Dry-run unless `execute: true`; admin is required for both."
+    description = "Set a VM's autostart flag on this machine (local virsh). Admin is required, dry run included."
 )]
 pub(crate) async fn unraid_vm_autostart(
     args: UnraidVmAutostartArgs,
@@ -152,7 +129,7 @@ pub(crate) async fn unraid_vm_autostart(
     require_admin("unraid.vm.autostart", ctx)?;
     crate::vm_availability::require().await?;
     let change = plan(&run_virsh, &args.vm, args.enabled).await?;
-    if args.execute && change != Change::NoOp {
+    if !ctx.dry_run() && change != Change::NoOp {
         let runner =
             privileged::runner().ok_or_else(|| anyhow!(privileged::missing_runner_blocker()))?;
         runner
@@ -166,7 +143,7 @@ pub(crate) async fn unraid_vm_autostart(
         vm: args.vm,
         enabled: args.enabled,
         changed: change != Change::NoOp,
-        executed: args.execute && change != Change::NoOp,
+        executed: !ctx.dry_run() && change != Change::NoOp,
     })
 }
 
@@ -313,7 +290,6 @@ mod tests {
             let args = UnraidVmAutostartArgs {
                 vm: "pbs".into(),
                 enabled: true,
-                execute: false,
             };
             let ctx = crate::authz::test_ctx(role);
             let e = block(unraid_vm_autostart(args, &ctx)).unwrap_err();

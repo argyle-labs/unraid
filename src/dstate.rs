@@ -1,15 +1,3 @@
-//! Read-only detection of processes stuck in uninterruptible sleep (`D`) on
-//! FUSE (shfs), and of zombie processes inside Docker containers.
-//!
-//! `/proc` is sampled twice, [`SAMPLE_INTERVAL`] apart; only a pid in `D` on a
-//! FUSE wait path in both samples is reported, so a slow uncached read does
-//! not trip it. Process age is shown as a hint only: `/proc` records when a
-//! process started, not when it entered `D`. No subprocesses.
-//!
-//! The same two samples give `shfs` CPU use, and the remediation text says
-//! whether a BMC/IPMI device exists, since a reboot that hangs on a host
-//! without one needs physical access.
-
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -18,26 +6,20 @@ use plugin_toolkit::contract::diagnostics::{Finding, Severity};
 
 use crate::checks::finding;
 
-/// Linux `USER_HZ`; `/proc/<pid>/stat` starttime is in these ticks.
 const CLK_TCK: u64 = 100;
 
 pub(crate) const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
-/// `shfs` CPU share (100 = one core) at or above which it is reported.
 const SHFS_CPU_WARN_PCT: f64 = 90.0;
 
-/// Device nodes and sysfs class the IPMI driver creates when a BMC exists.
 const IPMI_PATHS: &[&str] = &["dev/ipmi0", "dev/ipmi/0", "dev/ipmidev/0", "sys/class/ipmi"];
 
-/// Kernel symbols a task blocks in while waiting on a FUSE request or inode.
 const FUSE_WAIT_SYMBOLS: &[&str] = &["fuse_", "request_wait_answer"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FuseWait {
     Yes,
     No,
-    /// wchan is opaque (`0`/empty, as under kptr restrictions) and `stack` is
-    /// unreadable (root-only), so the wait channel cannot be classified.
     Unknown,
 }
 
@@ -46,29 +28,22 @@ pub(crate) struct ProcInfo {
     pub pid: u32,
     pub comm: String,
     pub state: char,
-    /// Seconds since the process started.
     pub age_secs: u64,
     pub wchan: String,
     pub fuse: FuseWait,
-    /// Short (12-char) Docker container id, when the process is in one.
     pub container: Option<String>,
 }
 
-/// Parse `/proc/<pid>/stat` into (comm, state, starttime ticks). `comm` may
-/// contain spaces and parens, so fields are split after the LAST `)`.
 pub(crate) fn parse_stat(text: &str) -> Option<(String, char, u64)> {
     let open = text.find('(')?;
     let close = text.rfind(')')?;
     let comm = text.get(open + 1..close)?.to_string();
     let rest: Vec<&str> = text.get(close + 1..)?.split_whitespace().collect();
     let state = rest.first()?.chars().next()?;
-    // rest[0] is field 3 (state); starttime is field 22.
     let start = rest.get(19)?.parse().ok()?;
     Some((comm, state, start))
 }
 
-/// Docker container id from `/proc/<pid>/cgroup` (cgroup v1 `/docker/<id>` or
-/// v2 `docker-<id>.scope`).
 pub(crate) fn container_from_cgroup(text: &str) -> Option<String> {
     for line in text.lines() {
         let path = line.rsplit(':').next().unwrap_or("");
@@ -101,8 +76,6 @@ pub(crate) fn classify(wchan: &str, stack: Option<&str>) -> FuseWait {
     }
 }
 
-/// Read one pid directory; `None` when it vanished, is not a pid, or is in
-/// neither `D` nor `Z` (only those pay for the extra file reads).
 fn read_proc(pid_dir: &Path, uptime_secs: u64) -> Option<ProcInfo> {
     let pid: u32 = pid_dir.file_name()?.to_str()?.parse().ok()?;
     let (comm, state, start) = parse_stat(&fs::read_to_string(pid_dir.join("stat")).ok()?)?;
@@ -127,7 +100,6 @@ fn read_proc(pid_dir: &Path, uptime_secs: u64) -> Option<ProcInfo> {
     })
 }
 
-/// Every `D` or `Z` process under `proc_root`, sorted by pid.
 pub(crate) fn scan(proc_root: &str) -> Vec<ProcInfo> {
     let uptime = fs::read_to_string(Path::new(proc_root).join("uptime"))
         .ok()
@@ -144,7 +116,6 @@ pub(crate) fn scan(proc_root: &str) -> Vec<ProcInfo> {
     out
 }
 
-/// Entries of `second` whose pid was in the same state in `first`.
 pub(crate) fn persisted(first: &[ProcInfo], second: Vec<ProcInfo>) -> Vec<ProcInfo> {
     second
         .into_iter()
@@ -169,7 +140,6 @@ fn join(v: &[&ProcInfo]) -> String {
     v.iter().map(|p| describe(p)).collect::<Vec<_>>().join("; ")
 }
 
-/// Summed utime+stime ticks of every `shfs` process.
 pub(crate) fn shfs_ticks(proc_root: &str) -> u64 {
     let Ok(rd) = fs::read_dir(proc_root) else {
         return 0;
@@ -182,13 +152,11 @@ pub(crate) fn shfs_ticks(proc_root: &str) -> u64 {
                 return None;
             }
             let rest: Vec<&str> = t.get(t.rfind(')')? + 1..)?.split_whitespace().collect();
-            // rest[0] is field 3; utime/stime are fields 14 and 15.
             Some(rest.get(11)?.parse::<u64>().ok()? + rest.get(12)?.parse::<u64>().ok()?)
         })
         .sum()
 }
 
-/// First IPMI path present under `root` (normally `/`).
 pub(crate) fn find_bmc(root: &str) -> Option<String> {
     IPMI_PATHS
         .iter()
@@ -196,12 +164,6 @@ pub(crate) fn find_bmc(root: &str) -> Option<String> {
         .map(|p| format!("/{p}"))
 }
 
-/// Sample `proc_root` twice, `interval` apart, and report what persisted. The
-/// second sample is skipped when the first shows no D/Z process and no shfs.
-/// shfs has nonzero CPU time on any host with the array started, so there
-/// diagnose always waits `interval` (2s) for the CPU measurement. The wait is
-/// async: plugin calls share one socket thread, so a blocking
-/// sleep would stall every other call.
 pub(crate) async fn check(proc_root: &str, sys_root: &str, interval: Duration) -> Vec<Finding> {
     let (first, t1) = (scan(proc_root), shfs_ticks(proc_root));
     if first.is_empty() && t1 == 0 {
@@ -214,8 +176,6 @@ pub(crate) async fn check(proc_root: &str, sys_root: &str, interval: Duration) -
     out
 }
 
-/// `shfs` CPU finding from the tick delta over `interval`; nothing when the
-/// interval is zero or use is below [`SHFS_CPU_WARN_PCT`].
 pub(crate) fn shfs_cpu(delta_ticks: u64, interval: Duration) -> Option<Finding> {
     let secs = interval.as_secs_f64();
     if secs <= 0.0 {
@@ -445,7 +405,10 @@ mod tests {
         r.proc(402, "sh", 'Z', 0, &[("cgroup", "0::/user.slice\n")]);
         let f = plugin_toolkit::reactor::block_on(check(r.str(), "/nonexistent", Duration::ZERO));
         assert_eq!(f[0].severity, Severity::Ok);
-        let z = f.iter().find(|f| f.id == "container-zombies").unwrap();
+        let z = f
+            .iter()
+            .find(|f| crate::checks::id(f) == "container-zombies")
+            .unwrap();
         assert_eq!(z.severity, Severity::Info);
         assert!(z.detail.contains(&CID[..12]));
         assert!(!z.detail.contains("pid 402"));
@@ -484,7 +447,6 @@ mod tests {
     fn shfs_ticks_sum_only_shfs_utime_and_stime() {
         let r = fake();
         let filler = |u: u64, st: u64| {
-            // fields 4..13 zero, 14 utime, 15 stime, 16..21 zero, 22 starttime
             format!(
                 "{} {u} {st} {} 0 0 0\n",
                 ["0"; 10].join(" "),
@@ -500,7 +462,6 @@ mod tests {
     #[test]
     fn shfs_cpu_warns_at_threshold_only() {
         let two = Duration::from_secs(2);
-        // 328 ticks over 2s at 100 Hz = 164%.
         let f = shfs_cpu(328, two).unwrap();
         assert_eq!(f.severity, Severity::Warn);
         assert!(f.detail.contains("164%"));

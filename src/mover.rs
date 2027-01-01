@@ -1,12 +1,3 @@
-//! `unraid.mover.run` / `unraid.mover.status` — Unraid's mover.
-//!
-//! The mover is started the way the Main page's "Move" button does it: a
-//! `cmdStartMover` request to emhttp's `/update.htm`, sent as
-//! [`PrivilegedOp::StartMover`] because emhttpd's socket is root-only. The
-//! mover counts as running while emhttp's `var.ini` flag says so or the pid in
-//! its pid file is alive. Files a client holds open, such as Time Machine
-//! sparsebundles, are skipped by the mover.
-
 use std::path::Path;
 
 use plugin_toolkit::prelude::*;
@@ -14,12 +5,8 @@ use plugin_toolkit::prelude::*;
 use crate::docker_adopt::privileged::{self, PrivilegedOp};
 use crate::share_cache::{self, EMHTTPD_SOCKET, VAR_INI};
 
-// Unraid's mover interface, unverified on a live host; correct here.
-/// The `/update.htm` query the Main page's "Move" button sends.
 const START_MOVER_QUERY: &str = "cmdStartMover=Move";
-/// The `var.ini` key emhttp sets to `"yes"` while the mover runs.
 const MOVER_ACTIVE_KEY: &str = "shareMoverActive";
-/// The pid file the mover script writes while it runs.
 const MOVER_PID: &str = "/var/run/mover.pid";
 const PROC: &str = "/proc";
 
@@ -40,13 +27,11 @@ pub(crate) fn start() -> Result<String> {
     start_in(Path::new(VAR_INI), Path::new(EMHTTPD_SOCKET))
 }
 
-#[orca_struct(eq)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(eq, rename_all = "camelCase")]
 pub struct MoverStatus {
     pub active: bool,
 }
 
-/// A pid file left by a mover that died reads inactive.
 fn pid_alive(pid_file: &Path, proc: &Path) -> bool {
     std::fs::read_to_string(pid_file)
         .ok()
@@ -69,11 +54,10 @@ pub(crate) fn status() -> Result<MoverStatus> {
     status_in(Path::new(VAR_INI), Path::new(MOVER_PID), Path::new(PROC))
 }
 
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(args, rename_all = "camelCase")]
 pub struct UnraidMoverStatusArgs {}
 
-#[orca_tool(
+#[orca::tool(
     id = "01a2924d-bf16-7b53-9dbc-efdb4580565d",
     domain = "unraid",
     verb = "mover.status",
@@ -83,17 +67,10 @@ async fn unraid_mover_status(_args: UnraidMoverStatusArgs, _ctx: &ToolCtx) -> Re
     status()
 }
 
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
-pub struct UnraidMoverRunArgs {
-    #[orca(description = "Only report whether the mover would be started.")]
-    #[arg(long, default_value_t = false)]
-    #[serde(default)]
-    pub dry_run: bool,
-}
+#[orca::object(args, rename_all = "camelCase")]
+pub struct UnraidMoverRunArgs {}
 
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase")]
 pub struct MoverRunOutput {
     #[orca(description = "Running before this call; a running mover is not started again.")]
     pub already_active: bool,
@@ -103,22 +80,21 @@ pub struct MoverRunOutput {
     pub executed: bool,
 }
 
-#[orca_tool(
+#[orca::tool(
     id = "01a2924d-bf16-7a74-b370-51b61431c998",
     domain = "unraid",
     verb = "mover.run",
     role = "admin",
-    execute_gated = false,
     reaches = ["privileged.apply"],
     description = "Start the mover. Poll `unraid.mover.status` until `active` is false."
 )]
 pub(crate) async fn unraid_mover_run(
-    args: UnraidMoverRunArgs,
+    _args: UnraidMoverRunArgs,
     ctx: &ToolCtx,
 ) -> Result<MoverRunOutput> {
     require_admin("unraid.mover.run", ctx)?;
     let already_active = status()?.active;
-    let execute = !args.dry_run && !already_active;
+    let execute = !ctx.dry_run() && !already_active;
     let applied = if execute {
         let runner =
             privileged::runner().ok_or_else(|| anyhow!(privileged::missing_runner_blocker()))?;
@@ -189,11 +165,8 @@ mod tests {
     #[test]
     fn run_requires_admin_even_for_a_dry_run() {
         let ctx = crate::authz::test_ctx(Some("user"));
-        let e = plugin_toolkit::reactor::block_on(unraid_mover_run(
-            UnraidMoverRunArgs { dry_run: true },
-            &ctx,
-        ))
-        .unwrap_err();
+        let e = plugin_toolkit::reactor::block_on(unraid_mover_run(UnraidMoverRunArgs {}, &ctx))
+            .unwrap_err();
         assert!(e.to_string().contains("unraid.mover.run: "), "{e}");
     }
 }

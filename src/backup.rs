@@ -1,45 +1,19 @@
-//! `unraid-config` backup KIND — captures an Unraid host's persistent
-//! configuration and restores it, over the toolkit's backup-kind bridge.
-//!
-//! Unraid keeps its persistent configuration under the flash boot device that is
-//! mounted at `/boot`, specifically `/boot/config` (`network.cfg`, `ident.cfg`,
-//! `disk.cfg`, `super.dat`, the `shares/` tree, plugins, ssh keys, …). This
-//! module resolves that directory robustly for both the normal flash-booted case
-//! and disk-based / relocated installs — it locates the config via the actual
-//! mount table rather than assuming a fixed device — then tars the tree into the
-//! host-local `payload_dir` the generic backup store shares with this
-//! subprocess. Restore reverses that, extracting the tree back to its resolved
-//! parent.
-//!
-//! The host's `BackupKindProxy` drives four ops over the socket as
-//! `unraid.__backup.{op}` (see [`crate::registration`]):
-//! `instances` → `["default"]`, `layout` → the `<category>/<class>/<name>` path
-//! segments, `backup` → a `{checksum, note}` outcome after writing the payload,
-//! and `restore` → `null` after extracting it.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use plugin_toolkit::serde_json::{self, Value, json};
 
-/// The normal flash-booted config directory.
 const BOOT_CONFIG: &str = "/boot/config";
-/// The kernel mount table this module reads to resolve the config location.
 const MOUNTS: &str = crate::procfs::MOUNTINFO;
-/// The tar written into `payload_dir` holding the captured config tree.
 const PAYLOAD_TAR: &str = "config.tar";
-/// The sidecar recording where the config tree was captured from, so restore
-/// targets the exact location even if live resolution would drift.
 const MANIFEST: &str = "manifest.json";
 
-/// A resolved config directory plus a human-readable note on how it was found.
 struct Resolved {
     dir: PathBuf,
     note: String,
 }
 
-/// Look up the source device and fstype backing `mountpoint` in [`MOUNTS`].
 fn mount_source(mountpoint: &str) -> Option<(String, String)> {
     crate::procfs::read_mounts(MOUNTS)
         .into_iter()
@@ -47,11 +21,6 @@ fn mount_source(mountpoint: &str) -> Option<(String, String)> {
         .map(|m| (m.source, m.fstype))
 }
 
-/// Resolve the Unraid config directory for both flash-booted and disk-based
-/// installs. Prefers `/boot/config` (the flash case); otherwise scans the mount
-/// table for a mount whose `config/` subtree carries Unraid's config markers.
-/// Returns an `Err` describing the failure when nothing resolvable is found, so
-/// a backup fails loud rather than silently capturing nothing.
 fn resolve_config_dir() -> Result<Resolved, String> {
     let boot_cfg = Path::new(BOOT_CONFIG);
     if boot_cfg.is_dir() {
@@ -92,8 +61,6 @@ fn resolve_config_dir() -> Result<Resolved, String> {
     ))
 }
 
-/// This host's name, used as the `<class>` layout segment. Cheap: a single
-/// sysfs read, falling back to `unraid`.
 fn hostname() -> String {
     fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
@@ -102,7 +69,6 @@ fn hostname() -> String {
         .unwrap_or_else(|| "unraid".to_string())
 }
 
-/// Tar `base` (a child of `parent`) into `tar_path`, preserving permissions.
 fn tar_create(parent: &Path, base: &std::ffi::OsStr, tar_path: &Path) -> Result<(), String> {
     let status = Command::new("tar")
         .arg("-cpf")
@@ -124,7 +90,6 @@ fn tar_create(parent: &Path, base: &std::ffi::OsStr, tar_path: &Path) -> Result<
     }
 }
 
-/// Extract `tar_path` into `dest_parent`, preserving permissions.
 fn tar_extract(tar_path: &Path, dest_parent: &Path) -> Result<(), String> {
     let status = Command::new("tar")
         .arg("-xpf")
@@ -144,8 +109,6 @@ fn tar_extract(tar_path: &Path, dest_parent: &Path) -> Result<(), String> {
     }
 }
 
-/// Capture the resolved config tree into `payload_dir`, returning the
-/// `{checksum, note}` outcome JSON the host records.
 fn do_backup(payload_dir: &str) -> Result<String, String> {
     let resolved = resolve_config_dir()?;
     let parent = resolved
@@ -182,8 +145,6 @@ fn do_backup(payload_dir: &str) -> Result<String, String> {
     serde_json::to_string(&outcome).map_err(|e| format!("encode outcome: {e}"))
 }
 
-/// Restore the config tree from `payload_dir` back to its location. Targets the
-/// parent recorded in the manifest, falling back to live resolution.
 fn do_restore(payload_dir: &str) -> Result<String, String> {
     let tar_path = Path::new(payload_dir).join(PAYLOAD_TAR);
     if !tar_path.is_file() {
@@ -214,7 +175,6 @@ fn do_restore(payload_dir: &str) -> Result<String, String> {
     Ok("null".to_string())
 }
 
-/// Extract the required `payload_dir` field from a backup/restore arg object.
 fn payload_dir_arg(args_json: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(args_json).map_err(|e| format!("decode args: {e}"))?;
     v.get("payload_dir")
@@ -223,8 +183,6 @@ fn payload_dir_arg(args_json: &str) -> Result<String, String> {
         .ok_or_else(|| "args missing `payload_dir`".to_string())
 }
 
-/// Dispatch a `unraid.__backup.*` op to the config backup implementation and
-/// encode the result. Called by [`crate::registration::backend_dispatch`].
 pub fn dispatch(op: &str, args_json: &str) -> Result<String, String> {
     match op {
         "instances" => serde_json::to_string(&["default"]).map_err(|e| e.to_string()),

@@ -1,9 +1,3 @@
-//! Masking of secret-looking values (env, labels, command flags, URL
-//! passwords) in everything these verbs return.
-//!
-//! The declared `role = "admin"` is not yet enforced for plugin tools
-//! (argyle-labs/orca#763), so dry-run output may reach non-admins.
-
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -11,31 +5,25 @@ use plugin_toolkit::hash::{hex_encode, sha256};
 
 use super::template::xml_escape;
 
-/// Substrings that mark a name as secret, case-insensitively.
 const SECRET_PARTS: &[&str] = &[
     "pass", "pwd", "token", "secret", "key", "auth", "cred", "cookie", "session", "private", "jwt",
     "salt", "dsn", "webhook", "signing", "encrypt", "claim",
 ];
 
-/// `pw` only as a whole word (`DB_PW`, `pw`), not inside `pwm` or `upward`.
 fn has_pw_word(n: &str) -> bool {
     n.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|w| w == "pw")
 }
 
-/// Env, flag and log-opt names whose values are masked.
 pub fn is_secret_key(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     SECRET_PARTS.iter().any(|p| n.contains(p)) || has_pw_word(&n)
 }
 
-/// Label keys whose values are masked: the env set plus `users`, which
-/// covers basic-auth user lists.
 pub fn is_secret_label_key(name: &str) -> bool {
     is_secret_key(name) || name.to_ascii_lowercase().contains("users")
 }
 
-/// Per-process random key, so a token cannot be checked against guesses.
 fn hmac_key() -> &'static [u8; 32] {
     static KEY: OnceLock<[u8; 32]> = OnceLock::new();
     KEY.get_or_init(|| {
@@ -61,8 +49,6 @@ fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
     sha256(&[&opad[..], &inner[..]].concat())
 }
 
-/// `<redacted:xxxxxxxx>` — a keyed (per-process) digest prefix: equal values
-/// in one output get equal tokens, but a token reveals nothing offline.
 pub fn token(value: &str) -> String {
     format!(
         "<redacted:{}>",
@@ -70,9 +56,6 @@ pub fn token(value: &str) -> String {
     )
 }
 
-/// Byte ranges of the passwords in every `scheme://user:password@host` in
-/// `v`. Each authority ends at the first `/`, `?`, `#` or whitespace; its
-/// userinfo ends at the last `@` (a raw `@` inside a password is common).
 fn url_password_ranges(v: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -94,8 +77,6 @@ fn url_password_ranges(v: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// Byte ranges of `password=…` / `pwd=…` values (any case) up to the next
-/// `;` or whitespace, as in connection strings.
 fn kv_password_ranges(v: &str) -> Vec<Range<usize>> {
     let lower = v.to_ascii_lowercase();
     let mut out = Vec::new();
@@ -115,7 +96,6 @@ fn kv_password_ranges(v: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// Every inline secret in a value, sorted and merged.
 fn secret_ranges(v: &str) -> Vec<Range<usize>> {
     let mut all = url_password_ranges(v);
     all.extend(kv_password_ranges(v));
@@ -130,7 +110,6 @@ fn secret_ranges(v: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// The inline secrets (URL passwords, `password=` values) in `v`.
 pub fn inline_secrets(v: &str) -> Vec<&str> {
     secret_ranges(v).into_iter().map(|r| &v[r]).collect()
 }
@@ -147,8 +126,6 @@ fn mask_inline(v: &str) -> String {
     out
 }
 
-/// An env value as shown: whole value masked for a secret name, otherwise
-/// any URL password inside it.
 pub fn mask(key: &str, value: &str) -> String {
     if is_secret_key(key) {
         token(value)
@@ -165,8 +142,6 @@ pub fn mask_label(key: &str, value: &str) -> String {
     }
 }
 
-/// A command flag name whose value is secret: secret-looking long names,
-/// and the conventional short password flag `-p` (also as `-p<value>`).
 fn is_secret_flag(flag: &str, short: bool) -> bool {
     if short {
         flag == "p"
@@ -175,7 +150,6 @@ fn is_secret_flag(flag: &str, short: bool) -> bool {
     }
 }
 
-/// Values of secret-looking `--flag value` / `--flag=value` / `-p value` args.
 pub fn secret_cmd_values(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut it = args.iter().peekable();
@@ -215,9 +189,6 @@ pub fn mask_cmd(args: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Textual masking of known secret values in free-form text (errors, notes).
-/// Values shorter than 4 characters are only masked structurally, where the
-/// key is known; replacing them as substrings would mangle unrelated text.
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
     values: Vec<String>,
@@ -245,8 +216,6 @@ impl Redactor {
         }
     }
 
-    /// Register an env pair: the value if the name is secret, else every
-    /// inline secret in it.
     pub fn add(&mut self, key: &str, value: &str) {
         if is_secret_key(key) {
             self.push(value);
@@ -272,8 +241,6 @@ impl Redactor {
         }
     }
 
-    /// Register everything secret in a spec: env, labels, log options and
-    /// command args.
     pub fn add_spec(&mut self, spec: &super::spec::RunSpec) {
         for (k, v) in &spec.env {
             self.add(k, v);
@@ -306,9 +273,6 @@ impl Redactor {
     }
 }
 
-/// `--log-opt k=v` / `--log-opt=k=v` values masked by key, in a
-/// whitespace-separated parameter string (dockerMan's ExtraParams). The
-/// original separators are kept.
 pub fn mask_extra_params(params: &str) -> String {
     let mut out = String::with_capacity(params.len());
     let mut next = false;
@@ -332,7 +296,6 @@ pub fn mask_extra_params(params: &str) -> String {
     out
 }
 
-/// A `key=value` log option with its value masked by key.
 pub fn mask_kv(kv: &str) -> String {
     match kv.split_once('=') {
         Some((k, v)) => format!("{k}={}", mask(k, v)),
@@ -340,7 +303,6 @@ pub fn mask_kv(kv: &str) -> String {
     }
 }
 
-/// Opening `<Config` followed by whitespace, at or after `from`.
 fn find_config(xml: &str, from: usize) -> Option<usize> {
     let mut i = from;
     while let Some(p) = xml[i..].find("<Config") {
@@ -357,10 +319,6 @@ fn find_config(xml: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// Mask Variable values (element text and `Default`) in template XML,
-/// whoever wrote it: entirely for a secret name or `Mask="true"`, otherwise
-/// any URL password inside them. Log options in `<ExtraParams>` are masked
-/// by key.
 pub fn mask_template_xml(xml: &str) -> String {
     let xml = mask_extra_params_element(xml);
     let mut out = String::with_capacity(xml.len());
@@ -433,7 +391,6 @@ fn mask_extra_params_element(xml: &str) -> String {
     )
 }
 
-/// Byte range (within `open`) and unescaped value of attribute `name`.
 fn attr(open: &str, name: &str) -> Option<(std::ops::Range<usize>, String)> {
     let needle = format!("{name}=\"");
     let mut from = 0;
@@ -567,7 +524,6 @@ mod tests {
         assert!(inline_secrets("https://h#a:b@c").is_empty());
         assert_eq!(inline_secrets("redis://:pw9@h:6379"), vec!["pw9"]);
         assert!(inline_secrets("http://u:@h").is_empty());
-        // Masked by position, even when the same text appears earlier.
         let m = mask("X", "pw9 redis://u:pw9@h");
         assert!(m.starts_with("pw9 redis://u:<redacted:"), "{m}");
     }
@@ -597,10 +553,8 @@ mod tests {
         let xml = "<Config\n  Name=\"X\" Target=\"OPAQUE\" Default=\"zzz-1\" Type=\"Variable\" Mask=\"true\">zzz-1</Config>";
         let out = mask_template_xml(xml);
         assert!(!out.contains("zzz-1"), "{out}");
-        // A Default whose escaped form differs is still found by position.
         let xml = r#"<Config Name="K" Target="API_KEY" Default="a&amp;b" Type="Variable">a&amp;b</Config>"#;
         assert!(!mask_template_xml(xml).contains("a&amp;b"));
-        // `XDefault=` is not the Default attribute.
         assert!(
             attr(r#"<Config XDefault="1" Default="2""#, "Default")
                 .unwrap()

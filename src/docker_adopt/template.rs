@@ -1,6 +1,3 @@
-//! Unraid dockerMan user templates (`my-<name>.xml`): build one from a
-//! [`RunSpec`], render it, and patch the `<Icon>` of an existing one.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::redact::is_secret_key;
@@ -9,11 +6,8 @@ use crate::labels;
 
 pub const TEMPLATES_DIR: &str = "/boot/config/plugins/dockerMan/templates-user";
 pub const DEFAULT_ICON_BASE: &str = "https://gitea.scottkey.me/argyle-labs";
-/// Hosts an icon base URL may point at, besides those in [`ICON_HOSTS_ENV`].
 pub const DEFAULT_ICON_HOSTS: &[&str] = &["gitea.scottkey.me"];
-/// Comma-separated extra icon hosts, set on the orca daemon.
 pub const ICON_HOSTS_ENV: &str = "ORCA_UNRAID_ICON_HOSTS";
-/// Marks a template orca wrote. An XML comment, which dockerMan ignores.
 pub const MANAGED_MARKER: &str = "<!-- managed-by: orca -->";
 
 pub fn template_path(name: &str) -> String {
@@ -28,8 +22,6 @@ pub fn inspect_backup_path(name: &str, date: &str) -> String {
     format!("{}.inspect-{date}.json", template_path(name))
 }
 
-/// An icon base must be https on an allowlisted host, with nothing a
-/// template or shell could misread.
 pub fn validate_icon_base(base: &str, extra_hosts: &[String]) -> Result<(), String> {
     let bad = || format!("invalid icon_base '{base}'");
     let rest = base
@@ -63,7 +55,6 @@ pub fn icon_url(base: &str, repo: &str) -> String {
     )
 }
 
-/// Whether `url` is an argyle-labs repo icon under `base`.
 pub fn is_orca_icon(base: &str, url: &str) -> bool {
     let prefix = format!("{}/", base.trim_end_matches('/'));
     url.strip_prefix(&prefix)
@@ -112,9 +103,6 @@ pub struct Template {
 }
 
 impl Template {
-    /// Map a spec onto template fields. Ports with a host IP, binds with
-    /// non-default propagation and volumes in `labeled` (by name) have no
-    /// Config form, so they go to ExtraParams.
     pub fn from_spec(
         spec: &RunSpec,
         icon: &str,
@@ -168,8 +156,6 @@ impl Template {
             });
         }
 
-        // dockerMan injects `TZ=""` before the template's variables; an explicit
-        // TZ variable comes later and wins.
         if !spec.tz.is_empty() {
             configs.push(TemplateConfig {
                 kind: ConfigKind::Variable,
@@ -218,7 +204,6 @@ impl Template {
         if let Some(r) = &spec.restart {
             extra.push(format!("--restart {}", spec::shell_quote(r)));
         }
-        // dockerMan always adds its own --pids-limit first; a later one wins.
         if let Some(n) = spec.pids_limit.filter(|n| *n != spec::UNRAID_PIDS_LIMIT) {
             extra.push(format!("--pids-limit {n}"));
         }
@@ -271,7 +256,6 @@ impl Template {
         el(&mut x, "Category", "");
         el(&mut x, "WebUI", "");
         el(&mut x, "Icon", &self.icon);
-        // dockerMan HTML-decodes these two fields once more after XML parsing.
         el(
             &mut x,
             "ExtraParams",
@@ -296,17 +280,12 @@ impl Template {
     }
 }
 
-/// How a named volume orca created is mounted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LabeledVolume {
     pub labels: BTreeMap<String, String>,
-    /// The data it replaces was empty, so docker must not fill it from the
-    /// image.
     pub nocopy: bool,
 }
 
-/// `--mount` value for a named volume that docker creates with its labels if
-/// it is ever missing. An existing volume keeps the labels it was created with.
 pub fn volume_mount_arg(source: &str, target: &str, read_only: bool, v: &LabeledVolume) -> String {
     let mut s = format!("type=volume,src={source},dst={target}");
     if read_only {
@@ -321,12 +300,10 @@ pub fn volume_mount_arg(source: &str, target: &str, read_only: bool, v: &Labeled
     s
 }
 
-/// Whether `path` can be a `--mount` field: docker splits the value as CSV.
 pub fn mount_safe(path: &str) -> bool {
     path.starts_with('/') && !path.contains([',', '"', '&', '\n', '\r'])
 }
 
-/// Byte range of `<ExtraParams>` and its text as dockerMan reads it.
 fn extra_params(xml: &str) -> Result<Option<(usize, usize, String)>, String> {
     if let Some(start) = xml.find("<ExtraParams/>") {
         return Ok(Some((start, start + "<ExtraParams/>".len(), String::new())));
@@ -340,16 +317,12 @@ fn extra_params(xml: &str) -> Result<Option<(usize, usize, String)>, String> {
         .ok_or_else(|| "template has an unclosed <ExtraParams>".to_string())?
         + inner;
     let text = xml_unescape(&xml[inner..end]);
-    // dockerMan HTML-decodes ExtraParams a second time; with no `&` left
-    // that decode is the identity, so the text can be rewritten exactly.
     if text.contains('&') {
         return Err("ExtraParams contains '&'; edit the template by hand".to_string());
     }
     Ok(Some((start, end + "</ExtraParams>".len(), text)))
 }
 
-/// Rewrite `<ExtraParams>` with `edit` applied to its words; adds the
-/// element when missing.
 fn edit_extra_params(
     xml: &str,
     edit: impl FnOnce(Vec<String>) -> Vec<String>,
@@ -381,8 +354,6 @@ fn edit_extra_params(
     })
 }
 
-/// `(key, value)` of each `-l`/`--label` in `words`, with the index range
-/// the flag occupies.
 fn label_flags(words: &[String]) -> Vec<(std::ops::Range<usize>, String, String)> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -405,9 +376,6 @@ fn label_flags(words: &[String]) -> Vec<(std::ops::Range<usize>, String, String)
     out
 }
 
-/// Make `<ExtraParams>` carry exactly `want` for the ownership keys,
-/// replacing any other value they have. Returns `xml` unchanged when it
-/// already does.
 pub fn set_labels(xml: &str, want: &BTreeMap<String, String>) -> Result<String, String> {
     let words = match extra_params(xml)? {
         Some((_, _, text)) => {
@@ -447,8 +415,6 @@ pub fn set_labels(xml: &str, want: &BTreeMap<String, String>) -> Result<String, 
     })
 }
 
-/// Replace the `<Config Type="Path">` whose value is `volume` with a
-/// `--mount` of `mount_arg` in ExtraParams. Exactly one such entry must exist.
 pub fn path_to_mount(xml: &str, volume: &str, mount_arg: &str) -> Result<String, String> {
     let mut spans = Vec::new();
     let mut from = 0;
@@ -517,14 +483,12 @@ pub fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// The text of the first `<Name>` element, if any.
 pub fn extract_name(xml: &str) -> Option<String> {
     let s = xml.find("<Name>")? + "<Name>".len();
     let e = xml[s..].find("</Name>")? + s;
     Some(xml_unescape(xml[s..e].trim()))
 }
 
-/// Byte range of the `<Icon>` element (`<Icon>…</Icon>` or `<Icon/>`).
 fn icon_span(xml: &str) -> Option<(usize, usize)> {
     if let Some(start) = xml.find("<Icon/>") {
         return Some((start, start + "<Icon/>".len()));
@@ -534,7 +498,6 @@ fn icon_span(xml: &str) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-/// The `<Icon>` text of a template, if any.
 pub fn extract_icon(xml: &str) -> Option<String> {
     let (s, e) = icon_span(xml)?;
     let inner = xml[s..e]
@@ -544,7 +507,6 @@ pub fn extract_icon(xml: &str) -> Option<String> {
     (!inner.is_empty()).then(|| xml_unescape(inner))
 }
 
-/// Replace (or add) `<Icon>` and ensure the managed marker is present.
 pub fn set_icon(xml: &str, url: &str) -> Result<String, String> {
     let element = format!("<Icon>{}</Icon>", xml_escape(url));
     let mut out = match icon_span(xml) {

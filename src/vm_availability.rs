@@ -1,18 +1,3 @@
-//! `unraid.vm.availability` — whether this host can run VMs right now, and if
-//! not, which layer is missing and how to fix it.
-//!
-//! CPU virtualization flags and the VM Manager on/off state come from the
-//! Unraid API. The daemon layer beneath an enabled VM Manager has no API, so it
-//! is probed locally (`/etc/libvirt` mount, libvirtd pid file, virtiofsd). Local
-//! probes, including the `/proc/cpuinfo` fallback, run only when no endpoint is
-//! registered or the auto-picked endpoint is loopback; a remote endpoint is
-//! answered from its API alone, since probing this box would describe the
-//! wrong machine. An endpoint that cannot be resolved is an error, not an
-//! unreachable API.
-//!
-//! VM verbs refuse with [`VmUnavailable`] when the stack is down, so a caller
-//! gets a reason and steps instead of "failed to connect to the hypervisor".
-
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -58,17 +43,16 @@ impl VmUnavailableReason {
     }
 }
 
-#[orca_struct]
-#[orca(
-    description = "Operator steps for an unavailable VM stack; the only remediation shape this module emits."
+#[orca::object(
+    description = "Operator steps for an unavailable VM stack; the only remediation shape this module emits.",
+    partial_eq,
+    rename_all = "camelCase"
 )]
-#[derive(PartialEq)]
-#[serde(rename_all = "camelCase")]
 pub struct VmRemediation {
     #[orca(description = "True once orca can apply the fix itself; every fix here is manual.")]
     pub automatic: bool,
     pub steps: Vec<String>,
-    #[serde(default)]
+    #[orca(default)]
     pub warning: Option<String>,
 }
 
@@ -82,21 +66,18 @@ impl VmRemediation {
     }
 }
 
-#[orca_struct]
-#[derive(PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase", partial_eq)]
 pub struct VmAvailability {
     pub available: bool,
-    #[serde(default)]
+    #[orca(default)]
     pub reason: Option<VmUnavailableReason>,
     pub detail: String,
-    #[serde(default)]
+    #[orca(default)]
     pub remediation: Option<VmRemediation>,
     #[orca(description = "`/usr/libexec/virtiofsd` exists, so share passthrough is possible.")]
     pub virtiofsd: bool,
 }
 
-/// A VM verb refused because VMs cannot be managed on this host.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VmUnavailable(pub VmAvailability);
 
@@ -117,13 +98,10 @@ impl fmt::Display for VmUnavailable {
 
 impl std::error::Error for VmUnavailable {}
 
-/// What the Unraid API reported; `None` where it could not answer.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ApiView {
     pub cpu_flags: Option<Vec<String>>,
-    /// `Enabled`/`Disabled` only; an unanswerable query is `None`.
     pub vm_manager: Option<VmManager>,
-    /// The endpoint is this machine, so local probes describe it.
     pub local: bool,
 }
 
@@ -131,7 +109,6 @@ fn has_virt_flag<'a>(mut flags: impl Iterator<Item = &'a str>) -> bool {
     flags.any(|f| f == "vmx" || f == "svm")
 }
 
-/// Fallback when the API is unreachable: flags from `/proc/cpuinfo`.
 fn local_virt_support(proc_root: &str) -> Option<bool> {
     let cpuinfo = fs::read_to_string(Path::new(proc_root).join("cpuinfo")).ok()?;
     let mut lines = cpuinfo
@@ -166,7 +143,6 @@ fn available(detail: String) -> VmAvailability {
     }
 }
 
-/// Availability for a libvirt daemon fault under an enabled VM Manager.
 pub(crate) fn daemon_fault(stack: &LibvirtStack) -> Option<VmAvailability> {
     match stack {
         LibvirtStack::DaemonStopped => Some(unavailable(
@@ -265,16 +241,15 @@ pub(crate) fn assess(
 }
 
 async fn api_view(endpoint: Option<String>) -> Result<ApiView> {
-    if endpoint.is_none() && crate::endpoint::endpoint_db::list()?.is_empty() {
+    if endpoint.is_none() && crate::instance::all()?.is_empty() {
         return Ok(local_view());
     }
     let explicit = endpoint.is_some();
-    let client = crate::tools::surface_client(endpoint, None, None, None).await?;
-    let local = !explicit && crate::endpoint::is_loopback_url(client.endpoint());
+    let client = crate::instance::client(endpoint).await?;
+    let local = !explicit && crate::instance::is_loopback_url(client.endpoint());
     api_view_from(&client, local).await
 }
 
-/// Query `client`; on failure, `local` degrades to local probes instead of erroring.
 async fn api_view_from(client: &crate::Client, local: bool) -> Result<ApiView> {
     let cpu_flags = match client.cpu_flags().await {
         Ok(flags) => flags,
@@ -320,8 +295,6 @@ fn gate(a: VmAvailability) -> std::result::Result<(), VmUnavailable> {
     }
 }
 
-/// Refuse with [`VmUnavailable`] unless this machine's libvirt can be driven;
-/// callers act through local virsh and files, so only local probes decide.
 pub(crate) async fn require() -> Result<()> {
     require_with(&local_view(), "/proc", "/var/run/libvirt")
 }
@@ -337,16 +310,15 @@ pub(crate) fn require_with(api: &ApiView, proc_root: &str, run_dir: &str) -> Res
     Ok(gate(assess(api, proc_root, run_dir, VIRTIOFSD))?)
 }
 
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(args, rename_all = "camelCase")]
 pub struct UnraidVmAvailabilityArgs {
     #[orca(description = "Registered unraid endpoint; optional when exactly one is registered.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub endpoint: Option<String>,
 }
 
-#[orca_tool(
+#[orca::tool(
     id = "01a2924d-bf19-7c56-a3af-e13527a3ab8e",
     domain = "unraid",
     verb = "vm.availability",
@@ -557,13 +529,11 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(
             e.to_string()
-                .contains("no unraid endpoint named `no-such-endpoint`"),
+                .contains("no enabled unraid instance named 'no-such-endpoint'"),
             "{e}"
         );
     }
 
-    /// Registers `tower-a` against a mock that fails every query, then runs
-    /// `availability` on it; returns the error and how many requests the mock saw.
     fn availability_on_failing_endpoint() -> (plugin_toolkit::anyhow::Error, usize) {
         use crate::test_support::{isolated, register, rt};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -618,7 +588,7 @@ pub(crate) mod tests {
 
     #[test]
     fn only_a_loopback_endpoint_counts_as_this_host() {
-        use crate::endpoint::is_loopback_url;
+        use crate::instance::is_loopback_url;
         assert!(is_loopback_url("http://127.0.0.1/graphql"));
         assert!(is_loopback_url("http://localhost:8080/graphql"));
         assert!(!is_loopback_url("https://10.0.0.5/graphql"));

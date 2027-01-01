@@ -1,5 +1,0 @@
-mutation ParityCheckPause {
-  parityCheck {
-    pause
-  }
-}

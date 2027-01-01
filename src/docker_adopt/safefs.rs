@@ -1,15 +1,3 @@
-//! Root-side file operations that act through directory descriptors, so a
-//! path an unprivileged user swaps mid-operation is never followed.
-//!
-//! `/mnt/user` and `/mnt/user/appdata` are world-writable without the sticky
-//! bit: anyone with access can rename any entry and plant a symlink in its
-//! place, at any depth. A path that was checked and is then reused can name a
-//! different place by the time it is used. Everything here instead walks from
-//! `/` one component at a time with `O_NOFOLLOW` (on Linux via `openat2` with
-//! `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH`), then acts relative to the
-//! resulting descriptor. A later swap can move or replace a directory entry,
-//! but cannot redirect a descriptor already held.
-
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -24,17 +12,12 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, Stat};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 
-/// Deepest tree walked; deeper trees are refused rather than exhausting fds.
 const MAX_DEPTH: usize = 256;
 
 fn dir_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
-/// Open one directory component of `at` without following a symlink.
-/// `openat2` is preferred; where it is unavailable, a single-component
-/// `openat(O_NOFOLLOW | O_DIRECTORY)` gives the same guarantee, because the
-/// name never contains `/` or `..`.
 fn open_component(at: BorrowedFd<'_>, name: &OsStr) -> rustix::io::Result<OwnedFd> {
     #[cfg(target_os = "linux")]
     {
@@ -53,7 +36,6 @@ fn open_component(at: BorrowedFd<'_>, name: &OsStr) -> rustix::io::Result<OwnedF
     rustix::fs::openat(at, name, dir_flags(), Mode::empty())
 }
 
-/// `name` as one path component: not empty, `.` or `..`, and no `/` or NUL.
 fn component(name: &str) -> Result<&OsStr> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
         bail!("{name:?} is not a single path component");
@@ -70,13 +52,11 @@ fn file_type(st: &Stat) -> FileType {
     FileType::from_raw_mode(st.st_mode)
 }
 
-// `st_mode`/`st_dev`/`st_ino` widths differ between Linux and macOS.
 #[allow(clippy::useless_conversion)]
 fn mode_bits(st: &Stat) -> u32 {
     u32::from(st.st_mode) & 0o7777
 }
 
-/// Why a directory with this owner and mode is unsafe to act on as root, if it is.
 pub fn root_owned_problem(path: &Path, uid: u32, mode: u32) -> Option<String> {
     if uid != 0 || mode & 0o022 != 0 {
         Some(format!(
@@ -90,7 +70,6 @@ pub fn root_owned_problem(path: &Path, uid: u32, mode: u32) -> Option<String> {
     }
 }
 
-/// An open directory, reached without following any symlink.
 #[derive(Debug)]
 pub struct Dir {
     fd: OwnedFd,
@@ -98,7 +77,6 @@ pub struct Dir {
 }
 
 impl Dir {
-    /// Open an absolute path, refusing a symlink at any component.
     pub fn open(path: &Path) -> Result<Dir> {
         if !path.is_absolute() {
             bail!("{} is not absolute", path.display());
@@ -121,9 +99,6 @@ impl Dir {
         })
     }
 
-    /// Resolve `path` first, then [`Dir::open`] the result. Only for trees
-    /// whose every ancestor is root-owned (`/boot`, `/var/lib/docker`,
-    /// `/usr/local/emhttp`), where the legitimate symlinks are root's own.
     pub fn open_canonical(path: &Path) -> Result<Dir> {
         let canon =
             std::fs::canonicalize(path).with_context(|| format!("resolve {}", path.display()))?;
@@ -138,12 +113,10 @@ impl Dir {
         Ok(rustix::fs::fstat(&self.fd)?)
     }
 
-    /// Permission bits (`0o7777`) of this directory.
     pub fn mode(&self) -> Result<u32> {
         Ok(mode_bits(&self.stat()?))
     }
 
-    /// Owner and mode problem of this directory, if root should not act in it.
     pub fn root_owned_problem(&self) -> Result<Option<String>> {
         let st = self.stat()?;
         Ok(root_owned_problem(&self.path, st.st_uid, mode_bits(&st)))
@@ -156,12 +129,10 @@ impl Dir {
         Ok(Dir { fd, path })
     }
 
-    /// The subdirectory `name`; a symlink there is refused.
     pub fn child(&self, name: &str) -> Result<Dir> {
         self.child_os(component(name)?)
     }
 
-    /// Like [`Dir::child`], `None` when nothing is there.
     pub fn child_opt(&self, name: &str) -> Result<Option<Dir>> {
         match self.stat_entry(name)? {
             None => Ok(None),
@@ -182,10 +153,6 @@ impl Dir {
         Ok(self.stat_entry(name)?.is_some())
     }
 
-    /// Create the subdirectory `name` (failing if anything is there) with
-    /// `mode`, and confirm the directory opened is the one just made: owned
-    /// by this process's uid and empty. Someone without that uid cannot have
-    /// swapped in a directory that passes.
     pub fn create_child(&self, name: &str, mode: u32) -> Result<Dir> {
         let n = component(name)?;
         rustix::fs::mkdirat(&self.fd, n, perm(0o700))
@@ -201,7 +168,6 @@ impl Dir {
         Ok(d)
     }
 
-    /// The subdirectory `name`, created with `mode` if missing.
     pub fn ensure_child(&self, name: &str, mode: u32) -> Result<Dir> {
         match self.child_opt(name)? {
             Some(d) => Ok(d),
@@ -209,7 +175,6 @@ impl Dir {
         }
     }
 
-    /// Names in this directory, without `.` and `..`.
     pub fn entries(&self) -> Result<Vec<OsString>> {
         let mut out = Vec::new();
         for e in rustix::fs::Dir::read_from(&self.fd)? {
@@ -222,8 +187,6 @@ impl Dir {
         Ok(out)
     }
 
-    /// Create the regular file `name` exclusively (never through a symlink)
-    /// and return it open for writing.
     pub fn create_file_open(&self, name: &str, mode: u32) -> Result<File> {
         let n = component(name)?;
         let fd = rustix::fs::openat(
@@ -261,7 +224,6 @@ impl Dir {
         Ok(Some(File::from(fd)))
     }
 
-    /// Read the regular file `name`; `None` when absent. A symlink is refused.
     pub fn read_file(&self, name: &str) -> Result<Option<Vec<u8>>> {
         let Some(mut f) = self.open_regular(component(name)?)? else {
             return Ok(None);
@@ -271,8 +233,6 @@ impl Dir {
         Ok(Some(buf))
     }
 
-    /// Replace `name` atomically via an exclusive temp file and `renameat`.
-    /// An existing `name` must be a regular file.
     pub fn replace_file(&self, name: &str, bytes: &[u8], mode: u32) -> Result<()> {
         if let Some(st) = self.stat_entry(name)?
             && file_type(&st) != FileType::RegularFile
@@ -287,8 +247,6 @@ impl Dir {
         })
     }
 
-    /// Unlink a non-directory `name` (a symlink itself, never its target).
-    /// `Ok(false)` when absent.
     pub fn remove_file(&self, name: &str) -> Result<bool> {
         match self.stat_entry(name)? {
             None => Ok(false),
@@ -302,7 +260,6 @@ impl Dir {
         }
     }
 
-    /// Delete everything inside this directory, walking by descriptor.
     pub fn clear(&self) -> Result<()> {
         self.clear_depth(0)
     }
@@ -324,8 +281,6 @@ impl Dir {
         Ok(())
     }
 
-    /// Names in this directory; `None`, read no further, once there are
-    /// more than `max`.
     fn entries_max(&self, max: u64) -> Result<Option<Vec<OsString>>> {
         let mut out = Vec::new();
         for e in rustix::fs::Dir::read_from(&self.fd)? {
@@ -341,8 +296,6 @@ impl Dir {
         Ok(Some(out))
     }
 
-    /// Give this directory `src`'s owner, group and permission bits, never
-    /// setuid. The sticky bit is kept.
     pub fn copy_owner_mode_from(&self, src: &Dir) -> Result<()> {
         let st = src.stat()?;
         rustix::fs::fchown(
@@ -355,22 +308,16 @@ impl Dir {
             .map_err(|e| anyhow!("chmod {}: {e}", self.path.display()))
     }
 
-    /// This directory's extended attributes, sorted by name, within
-    /// [`MANIFEST_LIMITS`].
     pub fn xattrs(&self) -> Result<Xattrs> {
         fd_xattrs(self.fd.as_fd(), &self.path, MANIFEST_LIMITS.xattr)
     }
 
-    /// Remove the empty subdirectory `name`.
     pub fn remove_empty_dir(&self, name: &str) -> Result<()> {
         let n = component(name)?;
         rustix::fs::unlinkat(&self.fd, n, AtFlags::REMOVEDIR)
             .map_err(|e| anyhow!("remove {}: {e}", self.path.join(n).display()))
     }
 
-    /// Move `name` to `to/to_name`, both relative to held descriptors.
-    /// Fails if `to/to_name` exists: `RENAME_NOREPLACE` where the filesystem
-    /// supports it, else a check just before the rename.
     pub fn rename_into(&self, name: &str, to: &Dir, to_name: &str) -> Result<()> {
         let (n, t) = (component(name)?, component(to_name)?);
         if to.exists(to_name)? {
@@ -389,8 +336,6 @@ impl Dir {
         })
     }
 
-    /// A path naming this exact directory for a child process:
-    /// `/proc/<pid>/fd/<n>`, valid while `self` is open.
     pub fn proc_path(&self) -> Result<String> {
         #[cfg(target_os = "linux")]
         {
@@ -420,8 +365,6 @@ fn split(path: &Path) -> Result<(Dir, &str)> {
     Ok((Dir::open_canonical(parent)?, name))
 }
 
-// Path forms for files in root-owned trees (see [`Dir::open_canonical`]).
-
 pub fn create_new_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let (d, n) = split(path)?;
     d.create_file(n, bytes, mode)
@@ -442,10 +385,6 @@ pub fn remove_file(path: &Path) -> Result<bool> {
     d.remove_file(n)
 }
 
-/// Refuse a tree root should not copy: anything but regular files,
-/// directories and symlinks (device nodes, FIFOs, sockets), setuid/setgid
-/// files, setuid directories, and nesting deeper than [`MAX_DEPTH`].
-/// A setgid directory only sets group inheritance and is allowed.
 pub fn check_copyable(root: &Dir) -> Result<()> {
     if root.mode()? & 0o4000 != 0 {
         bail!("{} is a setuid directory", root.path.display());
@@ -479,11 +418,6 @@ fn check_copyable_depth(dir: &Dir, depth: usize) -> Result<()> {
     Ok(())
 }
 
-/// A content summary of a tree: entry count, regular-file bytes, and a
-/// sha256 over one row per entry, `(path, type, size, mode, uid, gid,
-/// content[, xattrs])`, where content is a file's sha256 or a symlink's
-/// target. Rows are hashed as the tree is walked, each directory's entries in
-/// byte order, so no list of rows is held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub entries: u64,
@@ -491,19 +425,14 @@ pub struct Manifest {
     pub digest: String,
 }
 
-/// Bounds on one manifest walk; exceeding any fails it.
 #[derive(Debug, Clone, Copy)]
 pub struct ManifestLimits {
     pub entries: u64,
-    /// Regular-file bytes read.
     pub bytes: u64,
-    /// One entry's xattr name list and values together.
     pub xattr: usize,
     pub time: Duration,
 }
 
-/// Linux caps one xattr name list and one value at 64 KiB each, so a
-/// legitimate entry with a few attributes fits.
 pub const MANIFEST_LIMITS: ManifestLimits = ManifestLimits {
     entries: 2_000_000,
     bytes: 1 << 40,
@@ -511,15 +440,10 @@ pub const MANIFEST_LIMITS: ManifestLimits = ManifestLimits {
     time: Duration::from_secs(60 * 60),
 };
 
-/// [`Manifest`] of everything under `root`, read by descriptor: no symlink
-/// is followed, and each file is hashed from the fd that was checked to be a
-/// regular file.
 pub fn manifest(root: &Dir) -> Result<Manifest> {
     manifest_within(root, false, MANIFEST_LIMITS)
 }
 
-/// [`manifest`] with every entry's extended attributes (file capabilities,
-/// ACLs, …) in its row, for copies that preserve them.
 pub fn manifest_with_xattrs(root: &Dir) -> Result<Manifest> {
     manifest_within(root, true, MANIFEST_LIMITS)
 }
@@ -564,7 +488,6 @@ impl Walk {
         Ok(())
     }
 
-    /// Length-prefixed, so no field's bytes can be read as another's.
     fn field(&mut self, b: &[u8]) {
         self.h.update((b.len() as u64).to_le_bytes());
         self.h.update(b);
@@ -604,7 +527,6 @@ fn manifest_into(dir: &Dir, rel: &[u8], depth: usize, w: &mut Walk) -> Result<()
     for n in names {
         w.check_time()?;
         w.entries += 1;
-        // A subdirectory walked earlier may have used up the budget.
         if w.entries > w.limits.entries {
             return Err(over(w));
         }
@@ -676,11 +598,8 @@ fn manifest_into(dir: &Dir, rel: &[u8], depth: usize, w: &mut Walk) -> Result<()
     Ok(())
 }
 
-/// Extended attributes as sorted `(name, value)` pairs.
 pub type Xattrs = Vec<(Vec<u8>, Vec<u8>)>;
 
-/// Every extended attribute, at most `max` bytes of names and values
-/// together. A filesystem without xattr support has none.
 fn fd_xattrs(fd: BorrowedFd<'_>, shown: &Path, max: usize) -> Result<Xattrs> {
     collect_xattrs(
         shown,
@@ -692,7 +611,6 @@ fn fd_xattrs(fd: BorrowedFd<'_>, shown: &Path, max: usize) -> Result<Xattrs> {
     )
 }
 
-/// A symlink's own extended attributes, read without following it.
 #[cfg(target_os = "linux")]
 fn symlink_xattrs(dir: &Dir, name: &OsStr, max: usize) -> Result<Xattrs> {
     use std::os::fd::AsRawFd;
@@ -743,8 +661,6 @@ fn collect_xattrs(
     Ok(out)
 }
 
-/// Call a size-then-fill xattr syscall, retrying while the value grows.
-/// `TOOBIG` when it needs more than `max` bytes.
 fn read_sized(
     max: usize,
     mut len: impl FnMut() -> rustix::io::Result<usize>,
@@ -753,8 +669,6 @@ fn read_sized(
     let mut requeried = false;
     for _ in 0..8 {
         let mut n = len()?;
-        // A zero-length read is itself a size query, so it cannot report ERANGE
-        // if the value grew; confirm the empty size instead of reading it.
         if n == 0 && !requeried {
             requeried = true;
             n = len()?;
@@ -855,14 +769,12 @@ pub(crate) mod tests {
         static AFTER_MKDIR: RefCell<Option<Hook>> = RefCell::new(None);
     }
 
-    /// Runs a test's swap between `mkdirat` and the open in `create_child`.
     pub(crate) fn after_mkdir(p: &Path) {
         if let Some(f) = AFTER_MKDIR.with(|h| h.borrow_mut().take()) {
             f(p);
         }
     }
 
-    /// Report a test that cannot run here, so a skip never reads as a pass.
     pub(crate) fn skip(why: &str) {
         eprintln!(
             "SKIP {}: {why}",
@@ -974,7 +886,6 @@ pub(crate) mod tests {
             return skip("needs root");
         }
         let (_d, r) = root();
-        // Root inside a user namespace (an unprivileged LXC, or a CI job in one) may not create devices.
         if rustix::fs::mknodat(
             rustix::fs::CWD,
             r.join("null"),
@@ -1082,7 +993,6 @@ pub(crate) mod tests {
         let m2 = manifest(&d).unwrap();
         assert_eq!((m2.entries, m2.bytes), (4, 8));
         assert_ne!(m.digest, m2.digest);
-        // Same names, sizes and modes, different bytes.
         let mtime = fs::metadata(r.join("z")).unwrap().modified().unwrap();
         fs::write(r.join("z"), b"54321").unwrap();
         File::options()
@@ -1181,8 +1091,6 @@ pub(crate) mod tests {
         assert!(e.contains("exceed 256 bytes"), "{e}");
     }
 
-    /// Names and link targets that differ only in bytes invalid as UTF-8
-    /// must not hash alike.
     #[cfg(target_os = "linux")]
     #[test]
     fn manifest_rows_use_raw_name_and_target_bytes() {

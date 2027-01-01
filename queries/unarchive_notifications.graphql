@@ -1,5 +1,0 @@
-mutation UnarchiveNotifications($ids: [PrefixedID!]!) {
-  unarchiveNotifications(ids: $ids) {
-    __typename
-  }
-}

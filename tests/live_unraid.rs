@@ -1,18 +1,3 @@
-//! Live typed-deserialization sweep against a real Unraid GraphQL API.
-//!
-//! Skipped unless `UNRAID_TEST_URL` is set (so CI stays green with no live
-//! host). Point it at the host's DIRECT LAN IP, not an FQDN behind a reverse
-//! proxy:
-//!   UNRAID_TEST_URL=https://<lan-ip> \
-//!   UNRAID_TEST_KEY=<x-api-key> UNRAID_TEST_INSECURE=1 \
-//!   cargo test --test live_unraid -- --nocapture
-//!
-//! For every read the plugin performs, it drives the real GraphQL client (the
-//! exact typed layer the topology collector + tools delegate to) and asserts
-//! the response deserializes into the generated `ResponseData`. A typed-parse
-//! failure is the bug class this test exists to catch; a GraphQL permission
-//! error (the key's role lacks a resource) is reported, not failed.
-
 use unraid::{Client, Config};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,10 +8,6 @@ enum Outcome {
     Other,
 }
 
-/// Classify a client result. `Ok` = typed body parsed. A permission/auth
-/// GraphQL error is `Denied` (role gap, not a surface defect). A message that
-/// smells like a schema mismatch is `Deser` — the failure a wrong/stale
-/// generated query produces.
 fn classify<T>(r: Result<T, unraid::UnraidError>) -> (Outcome, String) {
     match r {
         Ok(_) => (Outcome::Ok, String::new()),
@@ -62,7 +43,6 @@ async fn live_read_sweep() {
     };
     let key = std::env::var("UNRAID_TEST_KEY").expect("UNRAID_TEST_KEY");
     let insecure = std::env::var("UNRAID_TEST_INSECURE").is_ok();
-    // Best-effort: a provider may already be installed process-wide.
     if rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .is_err()

@@ -1,22 +1,3 @@
-//! `unraid.share.cache` — per-share cache tiering: `shareUseCache`,
-//! `shareCachePool` and `shareFloor` — and the emhttp write path
-//! `unraid.share.update` uses to set them.
-//!
-//! The GraphQL `Share` type carries only a `cache` boolean and `floor`, with no
-//! cache mode or pool, and the API has no share mutation. Reads therefore come
-//! from emhttp's world-readable `shares.ini` (the settings emhttp loaded).
-//! Writes go through emhttp itself, as [`PrivilegedOp::SetShareCache`]: the
-//! same `cmdEditShare` request the web UI's Share settings page sends to
-//! `/update.htm`, over emhttpd's local socket the way Unraid's `emcmd` does.
-//! emhttp then writes the share cfg and applies it live. Editing the cfg file
-//! directly instead would be overwritten by emhttp's in-memory copy on its
-//! next share save.
-//!
-//! `cmdEditShare` sets every share field it is given, so the request carries
-//! the share's current values from `shares.ini` with only the changed ones
-//! replaced. The share's persisted cfg is snapshotted before and after to
-//! verify: the requested keys changed and nothing else did.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -25,18 +6,11 @@ use plugin_toolkit::prelude::*;
 use crate::docker_adopt::safefs;
 use crate::smb_share_write::validate_share_name;
 
-/// emhttp's per-share state, one `["name"]` section per user share.
 pub(crate) const SHARES_INI: &str = "/var/local/emhttp/shares.ini";
 const USE_CACHE_MODES: &[&str] = &["no", "yes", "only", "prefer"];
 pub(crate) const VAR_INI: &str = "/var/local/emhttp/var.ini";
 pub(crate) const EMHTTPD_SOCKET: &str = "/var/run/emhttpd.socket";
-/// `<share>.cfg` per user share: only `shareXxx="value"` settings, no runtime
-/// state; emhttpd rewrites it on `cmdEditShare` (the keys are ShareEdit.page's
-/// field names, unraid/webgui `emhttp/plugins/dynamix/ShareEdit.page`).
 const SHARES_CFG_DIR: &str = "/boot/config/shares";
-/// The Share settings form's fields, paired with their `shares.ini` keys:
-/// the inputs unraid/webgui `emhttp/plugins/dynamix/ShareEdit.page` submits
-/// for an existing share (`shareCOW` is disabled there, so never sent).
 pub(crate) const EDIT_FIELDS: &[(&str, &str)] = &[
     ("shareName", "name"),
     ("shareNameOrig", "name"),
@@ -51,8 +25,7 @@ pub(crate) const EDIT_FIELDS: &[(&str, &str)] = &[
     ("shareCachePool2", "cachePool2"),
 ];
 
-#[orca_struct(eq)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(eq, rename_all = "camelCase")]
 pub struct ShareCache {
     pub share: String,
     #[orca(description = "no | yes | only | prefer.")]
@@ -64,8 +37,6 @@ pub struct ShareCache {
 
 pub(crate) type Sections = Vec<(String, BTreeMap<String, String>)>;
 
-/// Parse an emhttp ini: optional `["name"]` headers, then `key="value"` lines.
-/// Keys before any header land in a section named "".
 pub(crate) fn parse_ini(text: &str) -> Sections {
     let mut out: Sections = vec![(String::new(), BTreeMap::new())];
     for line in text.lines() {
@@ -80,31 +51,6 @@ pub(crate) fn parse_ini(text: &str) -> Sections {
     out
 }
 
-fn to_share(share: &str, kv: &BTreeMap<String, String>) -> ShareCache {
-    let get = |k: &str| kv.get(k).cloned().unwrap_or_default();
-    ShareCache {
-        share: share.to_string(),
-        use_cache: get("useCache"),
-        cache_pool: get("cachePool"),
-        floor: get("floor"),
-    }
-}
-
-pub(crate) fn parse_shares_ini(text: &str) -> Vec<ShareCache> {
-    parse_ini(text)
-        .iter()
-        .skip(1)
-        .map(|(s, kv)| to_share(s, kv))
-        .collect()
-}
-
-fn read_shares(ini: &Path) -> Result<Vec<ShareCache>> {
-    let text = std::fs::read_to_string(ini).map_err(|e| anyhow!("read {}: {e}", ini.display()))?;
-    Ok(parse_shares_ini(&text))
-}
-
-/// Pool names as Unraid accepts them: a lowercase letter, then lowercase
-/// letters, digits or '_'.
 fn validate_pool(p: &str) -> Result<()> {
     let ok = p.len() <= 40
         && p.bytes().next().is_some_and(|c| c.is_ascii_lowercase())
@@ -116,14 +62,11 @@ fn validate_pool(p: &str) -> Result<()> {
     Ok(())
 }
 
-/// One validated change; built identically on both sides of the privilege
-/// boundary. `None` fields are left as they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShareCacheRequest {
     pub share: String,
     pub use_cache: Option<String>,
     pub cache_pool: Option<String>,
-    /// The secondary pool; `Some("")` makes the array the secondary.
     pub cache_pool2: Option<String>,
     pub floor_kib: Option<u64>,
 }
@@ -196,8 +139,6 @@ pub(crate) fn urlencode(v: &str) -> String {
         .collect()
 }
 
-/// Every form field (which is also its cfg key) with the value sent: the
-/// requested ones replaced, the rest at their current value.
 fn form_values(
     current: &BTreeMap<String, String>,
     req: &ShareCacheRequest,
@@ -217,8 +158,6 @@ fn form_values(
         .collect()
 }
 
-/// The `/update.htm` query for `req`: every form field at its current value,
-/// the requested ones replaced.
 fn edit_query(current: &BTreeMap<String, String>, req: &ShareCacheRequest, csrf: &str) -> String {
     let mut q: Vec<String> = form_values(current, req)
         .iter()
@@ -237,7 +176,6 @@ pub(crate) fn emhttp_write_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Send one GET to emhttpd's unix socket, as `emcmd` does with curl.
 pub(crate) fn emhttp_get(socket: &Path, query: &str) -> Result<()> {
     use std::io::{Read, Write};
     let mut s = std::os::unix::net::UnixStream::connect(socket)
@@ -267,8 +205,6 @@ pub(crate) fn read_csrf(var_ini: &Path) -> Result<String> {
         .ok_or_else(|| anyhow!("no csrf_token in {}", var_ini.display()))
 }
 
-/// Apply `req` through emhttp, then confirm it in the share's cfg. Returns
-/// the fields changed.
 pub(crate) fn apply_in(
     ini: &Path,
     cfg_dir: &Path,
@@ -290,7 +226,6 @@ pub(crate) fn apply_in(
         .ok_or_else(|| anyhow!("no share '{}' in {}", req.share, ini.display()))?;
     let csrf = read_csrf(var_ini)?;
     let cfg = cfg_dir.join(format!("{}.cfg", req.share));
-    // A share never saved in the UI has no cfg yet: emhttp creates it.
     let snapshot = |p: &Path| -> Result<BTreeMap<String, String>> {
         Ok(match safefs::read_file(p)? {
             Some(b) => parse_ini(&String::from_utf8_lossy(&b)).remove(0).1,
@@ -309,11 +244,6 @@ pub(crate) fn apply_in(
         .join("; "))
 }
 
-/// Require the requested cfg keys at their new values and every other key
-/// present before unchanged, so a setting emhttp reset (SMB/NFS export,
-/// security, case sensitivity, a field missing from [`EDIT_FIELDS`]) is
-/// caught. A key emhttp newly writes must hold the value the form sent for
-/// it; keys the form did not send (defaults like `shareCOW`) are accepted.
 fn check_read_back(
     before: &BTreeMap<String, String>,
     after: &BTreeMap<String, String>,
@@ -358,8 +288,6 @@ fn check_read_back(
     Ok(())
 }
 
-/// `precheck` runs under the emhttp write lock, so nothing that also takes
-/// it (such as starting the mover) can slip in between check and write.
 pub(crate) fn apply(
     req: &ShareCacheRequest,
     precheck: impl FnOnce() -> Result<()>,
@@ -372,50 +300,6 @@ pub(crate) fn apply(
         req,
         precheck,
     )
-}
-
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
-pub struct UnraidShareCacheArgs {
-    #[orca(description = "Only this share; all shares when omitted.")]
-    #[arg(long)]
-    #[serde(default)]
-    pub share: Option<String>,
-}
-
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
-pub struct ShareCacheOutput {
-    pub shares: Vec<ShareCache>,
-}
-
-pub(crate) fn list_in(ini: &Path, share: Option<&str>) -> Result<Vec<ShareCache>> {
-    let all = read_shares(ini)?;
-    match share {
-        None => Ok(all),
-        Some(s) => {
-            let one: Vec<_> = all.into_iter().filter(|c| c.share == s).collect();
-            if one.is_empty() {
-                bail!("no share '{s}' in {}", ini.display());
-            }
-            Ok(one)
-        }
-    }
-}
-
-#[orca_tool(
-    id = "01a2924d-bf17-7ab0-9d92-e192784d3012",
-    domain = "unraid",
-    verb = "share.cache",
-    description = "Report each share's cache mode, pool and floor."
-)]
-async fn unraid_share_cache(
-    args: UnraidShareCacheArgs,
-    _ctx: &ToolCtx,
-) -> Result<ShareCacheOutput> {
-    Ok(ShareCacheOutput {
-        shares: list_in(Path::new(SHARES_INI), args.share.as_deref())?,
-    })
 }
 
 #[cfg(test)]
@@ -445,23 +329,6 @@ floor=\"\"
     }
 
     #[test]
-    fn parses_every_share_section() {
-        let s = parse_shares_ini(INI);
-        assert_eq!(s.len(), 2);
-        assert_eq!(
-            s[0],
-            ShareCache {
-                share: "appdata".into(),
-                use_cache: "only".into(),
-                cache_pool: "cache".into(),
-                floor: "0".into(),
-            }
-        );
-        assert_eq!(s[1].use_cache, "no");
-        assert!(s[1].cache_pool.is_empty());
-    }
-
-    #[test]
     fn requests_are_validated() {
         let e = |m: Option<&str>, p: Option<&str>, f: Option<u64>| {
             ShareCacheRequest::new("pbs", m, p, f)
@@ -480,8 +347,6 @@ floor=\"\"
         assert!(ShareCacheRequest::new("pbs", Some("yes"), Some("nvme_2"), Some(0)).is_ok());
     }
 
-    /// A fake emhttpd: records the request line and rewrites `pbs.cfg` (and
-    /// `shares.ini`, when given) before answering, as emhttp does.
     fn fake_emhttp(
         f: &FakeRoot,
         cfg: String,

@@ -1,30 +1,8 @@
-//! Pull a fresh introspection JSON from a live Unraid server and persist
-//! it next to the committed schemas. Intended as a dev-time utility:
-//! whoever runs it commits the resulting file so codegen has a stable
-//! input. Slice B builds the orca CLI/tool wrapper on top of this.
-//!
-//! Two-step protocol:
-//! 1. Probe `vars { version }` with the authenticated token. This both
-//!    confirms the token works AND yields the filename
-//!    (`<version>.introspection.json`).
-//! 2. Run the standard introspection query (open on Unraid even without
-//!    a token — but we send the token anyway, matches normal runtime).
-//!
-//! The output filename is derived from the probed version. Callers
-//! supply the destination directory so the same primitive serves both
-//! "write into the repo source tree" and "stash in a tmpdir for diffing"
-//! use cases.
-
 use crate::{Client, Config};
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{self, Value};
 use std::path::{Path, PathBuf};
 
-/// Drift report: live server schema vs the committed one for the
-/// version we generated code against. `embedded` is `None` when the
-/// probed Unraid version has no matching committed schema — in that
-/// case `identical` is always `false` and the caller should fetch
-/// (`schema_pull`) to add support.
 #[derive(Debug, Clone)]
 pub struct DriftReport {
     pub probed_version: String,
@@ -33,9 +11,6 @@ pub struct DriftReport {
     pub identical: bool,
 }
 
-/// Pull the live introspection and compare to the committed schema for
-/// the probed Unraid version. Returns a report so callers can decide
-/// whether to warn-and-continue or hard-fail.
 pub async fn check_drift(cfg: Config) -> Result<DriftReport> {
     bounded(
         &cfg.endpoint(),
@@ -64,8 +39,6 @@ async fn check_drift_inner(cfg: Config) -> Result<DriftReport> {
     })
 }
 
-/// Lookup the embedded introspection JSON for a probed version, if any.
-/// Pre-release suffixes are stripped (`7.3.1-rc1` → `7.3.1`).
 pub fn embedded_for(probed: &str) -> Option<&'static str> {
     let trimmed = probed
         .split(|c: char| !c.is_ascii_digit() && c != '.')
@@ -92,21 +65,14 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     plugin_toolkit::hash::sha256_hex(bytes)
 }
 
-/// Result of a successful schema pull.
 #[derive(Debug)]
 pub struct SchemaPull {
-    /// Probed Unraid version (e.g. `"7.3.1"`).
     pub version: String,
-    /// Absolute path of the written JSON file.
     pub path: PathBuf,
-    /// SHA-256 of the file contents (hex).
     pub sha256: String,
-    /// File size in bytes.
     pub bytes: u64,
 }
 
-/// Run the schema pull. `dir` is the directory to write into — the file
-/// name is always `<version>.introspection.json`. Overwrites if present.
 pub async fn schema_pull(cfg: Config, dir: &Path) -> Result<SchemaPull> {
     bounded(
         &cfg.endpoint(),
@@ -164,11 +130,6 @@ async fn run_introspection(cfg: &Config) -> Result<String> {
     introspect_raw(&cfg.endpoint(), &cfg.headers(), cfg.insecure).await
 }
 
-/// Run the standard GraphQL introspection query against `endpoint` and
-/// return the raw response text — verbatim bytes, no re-serialization, so
-/// downstream sha256 matches what the server actually sent. `headers` is
-/// passed through (typically `x-api-key`); `insecure` skips TLS cert
-/// verification (Unraid ships self-signed certs by default).
 pub async fn introspect_raw(
     endpoint: &str,
     headers: &std::collections::HashMap<String, String>,
@@ -270,8 +231,6 @@ mod tests {
     #[tokio::test]
     async fn writes_versioned_file_and_returns_hash() {
         let server = MockServer::start().await;
-        // Both vars-version probe and introspection hit /graphql; wiremock
-        // matches in registration order — register version first.
         Mock::given(method("POST"))
             .and(path("/graphql"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({

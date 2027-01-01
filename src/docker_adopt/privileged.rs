@@ -1,17 +1,3 @@
-//! The root-only half of the `unraid.docker.*` verbs.
-//!
-//! On Unraid the plugin runs as the unprivileged `orca` user (in the `docker`
-//! group), which cannot write `/boot` templates or the autostart file, or run
-//! `rebuild_container`. Those effects are a closed set of [`PrivilegedOp`]s.
-//! Each carries only self-contained values; [`execute`] runs as root and
-//! re-derives and re-validates every path itself, never trusting one from the
-//! caller.
-//!
-//! Root is reached through a [`PrivilegedRunner`]: [`Direct`] when the plugin
-//! already runs as root, or [`Sudo`], the core seam
-//! `sudo -n $ORCA_BIN admin plugin-apply` (argyle-labs/orca#762), which runs
-//! this binary as `unraid --privileged-op` with `{op, payload}` on stdin.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -27,21 +13,13 @@ use super::safefs::{self, Dir};
 use super::template::{self, MANAGED_MARKER};
 use super::validate_name;
 
-/// Argument that puts the plugin binary into one-shot privileged mode.
 pub const PRIVILEGED_FLAG: &str = "--privileged-op";
-/// Env naming the orca binary whose `admin plugin-apply` is the sudo seam.
 pub const ORCA_BIN_ENV: &str = "ORCA_BIN";
 const MAX_TEMPLATE_BYTES: usize = 1 << 20;
 const MAX_INSPECT_BYTES: usize = 1 << 20;
 
-#[orca_struct]
-#[derive(PartialEq)]
-#[serde(
-    tag = "op",
-    content = "payload",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[orca::object(partial_eq, rename_all = "snake_case")]
+#[orca(tag = "op", content = "payload", deny_unknown)]
 pub enum PrivilegedOp {
     #[orca(description = "Proves a root path exists; changes nothing.")]
     Ping,
@@ -81,13 +59,13 @@ pub enum PrivilegedOp {
         share: String,
         use_cache: Option<String>,
         cache_pool: Option<String>,
-        #[serde(default)]
+        #[orca(default)]
         cache_pool2: Option<String>,
         floor_kib: Option<u64>,
         #[orca(
             description = "Disks and pools under `/mnt` that must hold none of the share's files, re-checked as root right before the write."
         )]
-        #[serde(default)]
+        #[orca(default)]
         require_empty: Vec<String>,
     },
     #[orca(description = "Start Unraid's mover through emhttp.")]
@@ -149,23 +127,19 @@ pub enum PrivilegedOp {
     },
 }
 
-#[orca_struct]
+#[orca::object]
 pub struct PrivilegedReply {
     pub ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(default, skip_if = "Option::is_none")]
     pub detail: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(default, skip_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// [`PrivilegedOp::VolumeEmpty`]'s reply for an empty volume.
 pub const VOLUME_EMPTY: &str = "empty";
 
-/// Precedes the full source manifest digest in a copy's or a
-/// [`PrivilegedOp::ManifestVolume`]'s reply.
 pub const MANIFEST_TAG: &str = "content manifest sha256:";
 
-/// The full manifest digest in a reply carrying [`MANIFEST_TAG`].
 pub fn manifest_digest(detail: &str) -> Option<String> {
     let rest = &detail[detail.find(MANIFEST_TAG)? + MANIFEST_TAG.len()..];
     let d: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
@@ -179,7 +153,6 @@ fn manifest_line(m: &safefs::Manifest) -> String {
     )
 }
 
-/// `err`, plus that emptying `what` afterwards failed, if it did.
 fn with_cleanup(
     err: plugin_toolkit::anyhow::Error,
     cleanup: Result<()>,
@@ -194,7 +167,6 @@ fn with_cleanup(
     }
 }
 
-/// A per-run id: `YYYYMMDD-HHMMSS-<8 hex>`.
 pub fn new_run_id() -> String {
     format!(
         "{}-{}",
@@ -219,7 +191,6 @@ pub fn validate_run_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// `YYYYMMDD-HHMMSS` names a real UTC date and time.
 fn real_timestamp(ts: &str) -> bool {
     let n = |r: std::ops::Range<usize>| ts[r].parse::<u32>().unwrap_or(u32::MAX);
     let (y, m, d) = (n(0..4), n(4..6), n(6..8));
@@ -245,8 +216,6 @@ pub fn validate_nonce(n: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a template body: well-formed enough for dockerMan, exactly one
-/// `<Name>`, and that name is `name`.
 pub fn check_template(name: &str, xml: &str) -> Result<()> {
     if xml.len() > MAX_TEMPLATE_BYTES {
         bail!("template is larger than {MAX_TEMPLATE_BYTES} bytes");
@@ -263,19 +232,10 @@ pub fn check_template(name: &str, xml: &str) -> Result<()> {
     }
 }
 
-/// Sentinel saved instead of a backup when no template existed.
 fn none_sentinel(name: &str, backup_id: &str) -> String {
     format!("{}.none", template::backup_path(name, backup_id))
 }
 
-// A copy is staged in `<appdata>/<name>/.orca-stage-<h>/data`, where `<h>`
-// is a hash of the run's nonce and the suffix. The stage is created 0700 by
-// root and checked to be the directory just made, so nothing else can reach
-// into it, and `cp -a` (which ends by giving `data` the source's owner and
-// mode) never exposes the tree mid-copy. A later process recognises its stage
-// by a token file inside holding the nonce, which is never shown and cannot be
-// read or written by anyone else; device/inode numbers are not used, since
-// shfs (FUSE) does not promise them stable across processes.
 const STAGE_TOKEN: &str = ".orca-stage-token";
 const STAGE_DATA: &str = "data";
 
@@ -290,9 +250,6 @@ fn stage_token(nonce: &str, suffix: &str) -> String {
     format!("{nonce}\n{suffix}\n")
 }
 
-/// This run's stage for `suffix` under the held `<name>` directory, after
-/// checking it is root's (this process's uid), 0700, and holds this run's
-/// token. `None` when there is no stage.
 pub fn open_stage(app: &Dir, nonce: &str, suffix: &str) -> Result<Option<Dir>> {
     validate_name("destination", suffix)?;
     validate_nonce(nonce)?;
@@ -309,8 +266,6 @@ pub fn open_stage(app: &Dir, nonce: &str, suffix: &str) -> Result<Option<Dir>> {
     Ok(Some(stage))
 }
 
-/// Delete a stage this process holds and checked: its data by descriptor,
-/// then the token, then the (now empty) stage directory.
 fn discard_stage(app: &Dir, stage: &Dir, name: &str) -> Result<()> {
     if let Some(d) = stage.child_opt(STAGE_DATA)? {
         d.clear()?;
@@ -320,8 +275,6 @@ fn discard_stage(app: &Dir, stage: &Dir, name: &str) -> Result<()> {
     app.remove_empty_dir(name)
 }
 
-/// Create this run's empty stage for `suffix` under `<appdata>/<name>`,
-/// refusing when `<name>/<suffix>` already exists. Returns `(<name>, stage)`.
 pub fn create_stage(appdata: &Dir, name: &str, suffix: &str, nonce: &str) -> Result<(Dir, Dir)> {
     validate_name("container name", name)?;
     validate_name("destination", suffix)?;
@@ -339,10 +292,6 @@ pub fn create_stage(appdata: &Dir, name: &str, suffix: &str, nonce: &str) -> Res
     Ok((app, stage))
 }
 
-/// Stage a verified copy of the held `src` under `<appdata>/<name>`:
-/// refuse anything unsafe to copy as root, `cp` into the held stage through
-/// `/proc/<pid>/fd/<n>` without security xattrs, re-check the copy, and
-/// compare manifests. On failure the stage is removed in this process.
 pub async fn stage_copy(
     appdata: &Dir,
     src: &Dir,
@@ -355,12 +304,9 @@ pub async fn stage_copy(
     let (app, stage) = create_stage(appdata, name, suffix, nonce)?;
     let sname = stage_name(nonce, suffix);
     let copied = async {
-        // The source's bounded manifest comes first, so a tree too large to
-        // verify is refused before anything is copied.
         let a = safefs::manifest(src)?;
         safefs::check_copyable(src)?;
         let to = format!("{}/{STAGE_DATA}", stage.proc_path()?);
-        // `-a` would also carry security.* xattrs (file capabilities).
         host::run(
             "/bin/cp",
             &[
@@ -399,10 +345,6 @@ pub async fn stage_copy(
     })
 }
 
-/// Copy the held `src` into the held, empty `dst` (a volume's data root)
-/// with extended attributes, verify it like [`stage_copy`] including them,
-/// and give `dst` the source root's owner and mode. A filesystem that cannot
-/// hold the attributes fails the copy. On failure `dst` is emptied again.
 pub async fn copy_into(src: &Dir, dst: &Dir, volume: &str) -> Result<String> {
     if !dst.entries()?.is_empty() {
         bail!("{} is not empty", dst.path().display());
@@ -412,8 +354,6 @@ pub async fn copy_into(src: &Dir, dst: &Dir, volume: &str) -> Result<String> {
     let copied = async {
         let from = format!("{}/.", src.proc_path()?);
         let to = format!("{}/.", dst.proc_path()?);
-        // A volume converts to an equivalent volume, so file capabilities
-        // and ACLs travel with it (unlike a copy into appdata).
         host::run(
             "/bin/cp",
             &[
@@ -455,8 +395,6 @@ pub async fn copy_into(src: &Dir, dst: &Dir, volume: &str) -> Result<String> {
     copied.map_err(|e| with_cleanup(e, dst.clear(), dst.path()))
 }
 
-/// Remove this run's staged copy of `suffix`. An exposed copy has no stage,
-/// so it is never removed here.
 pub fn remove_staged(app: &Dir, nonce: &str, suffix: &str) -> Result<String> {
     let stage = open_stage(app, nonce, suffix)?.ok_or_else(|| {
         anyhow!(
@@ -468,7 +406,6 @@ pub fn remove_staged(app: &Dir, nonce: &str, suffix: &str) -> Result<String> {
     Ok(format!("removed staged copy for {suffix}"))
 }
 
-/// Move this run's staged copy to `<name>/<suffix>` and drop the stage.
 pub fn expose_staged(app: &Dir, nonce: &str, suffix: &str) -> Result<String> {
     let stage =
         open_stage(app, nonce, suffix)?.ok_or_else(|| anyhow!("no staged copy for {suffix}"))?;
@@ -487,8 +424,6 @@ fn app_dir(name: &str) -> Result<Dir> {
     appdata_dir()?.child(name)
 }
 
-/// Retire stack `dir_name` from the held stacks `root` into `retired`,
-/// both directories root-owned and not group/world-writable.
 pub fn retire_pinned(root: &Dir, dir_name: &str, retired: &Dir, to_name: &str) -> Result<()> {
     if let Some(why) = root.root_owned_problem()? {
         bail!("refusing to retire a stack: {why}");
@@ -503,7 +438,6 @@ pub fn retire_pinned(root: &Dir, dir_name: &str, retired: &Dir, to_name: &str) -
     root.rename_into(dir_name, retired, to_name)
 }
 
-/// `dir/<file name of path>`: the template-side paths, rooted at `dir`.
 fn in_dir(dir: &Path, path: &str) -> PathBuf {
     dir.join(Path::new(path).file_name().unwrap_or_default())
 }
@@ -544,8 +478,6 @@ pub fn save_inspect_in(dir: &Path, name: &str, json: &str, backup_id: &str) -> R
     Ok(format!("saved {}", path.display()))
 }
 
-/// Undo `write_template_in` for `backup_id`. Errors, changing nothing, when
-/// that run left neither a backup nor a "none" sentinel.
 pub fn restore_template_in(dir: &Path, name: &str, backup_id: &str) -> Result<String> {
     validate_name("container name", name)?;
     validate_run_id(backup_id)?;
@@ -586,9 +518,6 @@ async fn ensure_stopped(name: &str) -> Result<ContainerInspect> {
     Ok(c)
 }
 
-/// Why `to` may not receive `from`'s data for container `c`: `from` must be
-/// an anonymous volume only `c` uses, and `to` must carry orca's labels for
-/// `c` at the path `c` mounts `from`.
 pub fn copy_into_problem(
     c: &ContainerInspect,
     from: &VolumeInspect,
@@ -640,7 +569,6 @@ async fn containers_using_volume(volume: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The data root of a plain local volume, held.
 async fn plain_local_volume(volume: &str) -> Result<Dir> {
     let v = host::inspect_volume(volume).await?;
     let path = VolumeInspect::expected_mountpoint(volume);
@@ -655,16 +583,9 @@ async fn plain_local_volume(volume: &str) -> Result<Dir> {
     Ok(d)
 }
 
-/// Run one op as root. Every input is re-validated here, and every file
-/// touched goes through [`safefs`].
 pub async fn execute(op: &PrivilegedOp) -> Result<String> {
     match op {
         PrivilegedOp::Ping => Ok("root".to_string()),
-        // A template's ExtraParams reach `docker run` via Rebuild, so these
-        // ops can start a privileged root container. [`serve_one`] admits them
-        // only for a caller that is root or in the `docker` group, which can
-        // already do that through the docker socket. The checks here pin the
-        // file's identity and location, not its content.
         PrivilegedOp::WriteTemplate {
             name,
             xml,
@@ -717,8 +638,6 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
             require_empty,
         } => {
             use crate::share_cache::{ShareCacheRequest, apply};
-            // A file landing between this walk and the write below is not
-            // caught; emhttp's lock covers only the mover check.
             let (s, disks) = (share.clone(), require_empty.clone());
             crate::share_placement::off_reactor(share, move || {
                 crate::share_placement::require_empty(&s, &disks)
@@ -936,8 +855,6 @@ pub async fn execute(op: &PrivilegedOp) -> Result<String> {
     }
 }
 
-/// The `--privileged-op` entry: one `{op, payload}` request (a `plugin` key
-/// from the core seam is ignored) in, one [`PrivilegedReply`] out.
 pub async fn serve_one(input: &str) -> PrivilegedReply {
     let result = async {
         if host::euid() != Some(0) {
@@ -948,8 +865,6 @@ pub async fn serve_one(input: &str) -> PrivilegedReply {
             o.remove("plugin");
         }
         let op: PrivilegedOp = serde_json::from_value(v).context("decode op")?;
-        // Trusted: set only by orca `admin plugin-apply` after `env_clear`;
-        // sudo's `env_reset` drops a caller-supplied value.
         let raw = std::env::var("ORCA_CALLER_UID").ok();
         let Some(uid) = caller_uid(raw.as_deref()) else {
             bail!("ORCA_CALLER_UID is missing or invalid; refusing every privileged op");
@@ -974,15 +889,12 @@ pub async fn serve_one(input: &str) -> PrivilegedReply {
 
 const DOCKER_GROUP: &str = "docker";
 
-/// Who may run an op, by the caller uid orca vouched for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallerPolicy {
     Root,
     RootOrDockerGroup,
 }
 
-/// The per-op policy table. Exhaustive, so a new op does not compile until it
-/// registers a policy.
 pub fn policy(op: &PrivilegedOp) -> CallerPolicy {
     match op {
         PrivilegedOp::Ping
@@ -1021,9 +933,6 @@ pub fn authorize(op: &PrivilegedOp, uid: u32, passwd: &str, group: &str) -> Resu
     Ok(())
 }
 
-/// The uid orca ran this op for. Only orca `admin plugin-apply` sets
-/// `ORCA_CALLER_UID`, after `env_clear`; sudo's `env_reset` drops any value the
-/// caller supplied. Absent or unparseable means unknown, never root.
 pub fn caller_uid(raw: Option<&str>) -> Option<u32> {
     raw?.trim().parse().ok()
 }
@@ -1032,9 +941,6 @@ fn read_db(path: &str) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
 
-/// Whether `uid` is root or a member of the docker group, by its primary gid
-/// or a supplementary entry, as `getgrouplist` resolves it from the files
-/// databases. Read directly so root never spawns a lookup process.
 pub fn may_start_containers(uid: u32, passwd: &str, group: &str) -> bool {
     if uid == 0 {
         return true;
@@ -1059,7 +965,6 @@ pub trait PrivilegedRunner: Send + Sync {
     fn run<'a>(&'a self, op: &'a PrivilegedOp) -> BoxFuture<'a, Result<String>>;
 }
 
-/// The plugin already runs as root.
 pub struct Direct;
 
 impl PrivilegedRunner for Direct {
@@ -1071,7 +976,6 @@ impl PrivilegedRunner for Direct {
     }
 }
 
-/// `sudo -n $ORCA_BIN admin plugin-apply` with `{plugin, op, payload}` on stdin.
 pub struct Sudo {
     pub orca_bin: String,
 }
@@ -1096,7 +1000,6 @@ impl Sudo {
     }
 }
 
-/// The root path available to this process, if any.
 pub fn runner() -> Option<Box<dyn PrivilegedRunner>> {
     if host::euid() == Some(0) {
         return Some(Box::new(Direct));
@@ -1106,7 +1009,6 @@ pub fn runner() -> Option<Box<dyn PrivilegedRunner>> {
         .then(|| Box::new(Sudo { orca_bin: bin }) as Box<dyn PrivilegedRunner>)
 }
 
-/// Blocker text when no root path exists.
 pub fn missing_runner_blocker() -> String {
     format!(
         "needs a root path: the plugin is not root and {ORCA_BIN_ENV} is not set, so the \
@@ -1208,8 +1110,6 @@ mod tests {
             name: "orca-no-such-container".into(),
         };
         let err = format!("{:#}", Direct.run(&op).await.unwrap_err());
-        // `execute`'s template lookup, which fails off-Unraid before the
-        // missing-template check; never `serve_one`'s root or caller gates.
         assert!(
             err.contains("templates-user") || err.contains("no template"),
             "{err}"
@@ -1293,8 +1193,6 @@ mod tests {
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     }
 
-    /// The attack from the review: after every check, `<appdata>/<name>` is
-    /// renamed away and replaced by a symlink to somewhere else.
     fn swap_app_for_symlink(root: &Path, outside: &Path) {
         fs::rename(root.join("pbs"), root.join("pbs-moved")).unwrap();
         std::os::unix::fs::symlink(outside, root.join("pbs")).unwrap();
@@ -1326,10 +1224,8 @@ mod tests {
         let (_d, root) = appdata();
         fs::create_dir_all(root.join("pbs/secrets/data")).unwrap();
         fs::write(root.join("pbs/secrets/data/key"), b"keep").unwrap();
-        // Someone renames another directory of `<name>` to the stage's name.
         fs::rename(root.join("pbs/secrets"), stage_of(&root)).unwrap();
         use std::os::unix::fs::PermissionsExt;
-        // Same owner and mode as a real stage; only the token is missing.
         fs::set_permissions(stage_of(&root), fs::Permissions::from_mode(0o700)).unwrap();
         let app = app_dir_at(&root, "pbs").unwrap();
         assert!(remove_staged(&app, NONCE, "config").is_err());
@@ -1337,7 +1233,6 @@ mod tests {
         assert!(stage_of(&root).join("data/key").exists());
         assert!(!root.join("pbs/config").exists());
 
-        // Right owner and token, wrong mode: still refused.
         fs::remove_dir_all(stage_of(&root)).unwrap();
         let (_a, _s) = create_stage(&open(&root), "pbs", "config", NONCE).unwrap();
         fs::set_permissions(stage_of(&root), fs::Permissions::from_mode(0o755)).unwrap();
@@ -1443,7 +1338,6 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        // Refused while scanning the source, before anything is copied.
         assert!(e.contains(&src.join("p").display().to_string()), "{e}");
         assert!(!root2.join("pbs").join(stage_name(NONCE, "config")).exists());
     }
@@ -1669,7 +1563,6 @@ mod tests {
             fs::read_to_string(dir.join(format!("my-pbs.xml.bak-{RUN}"))).unwrap(),
             "old"
         );
-        // A second write in the same run must not clobber the backup.
         assert!(write_template_in(&dir, "pbs", TPL, RUN).is_err());
         assert!(restore_template_in(&dir, "pbs", "20261004-120001-0123abcd").is_err());
         assert_eq!(fs::read_to_string(&tpl).unwrap(), TPL);

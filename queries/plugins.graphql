@@ -1,8 +1,0 @@
-query Plugins {
-  plugins {
-    name
-    version
-    hasApiModule
-    hasCliModule
-  }
-}

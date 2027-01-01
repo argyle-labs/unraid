@@ -1,11 +1,3 @@
-//! Read-only SMB share inventory and guest-write check.
-//!
-//! Reads Unraid's generated `/etc/samba/smb-shares.conf` (world-readable) and,
-//! when readable, the operator's `/boot/config/smb-extra.conf` (root-only),
-//! which can define more shares. Access follows Samba's rules: a non-empty
-//! `valid users` admits only those users, so guests are refused whatever
-//! `public` says; `write list` grants write on a read-only share.
-
 use std::fs;
 
 use plugin_toolkit::contract::diagnostics::{Finding, Severity};
@@ -20,9 +12,7 @@ pub(crate) struct SmbShare {
     pub name: String,
     pub path: String,
     pub guest_ok: bool,
-    /// `guest only`: every connection runs as the guest account.
     pub guest_only: bool,
-    /// The account guests run as (`guest account`, Samba default `nobody`).
     pub guest_account: String,
     pub writeable: bool,
     pub valid_users: Vec<String>,
@@ -31,13 +21,10 @@ pub(crate) struct SmbShare {
 }
 
 impl SmbShare {
-    /// Guests can connect: `public`/`guest ok` set and no `valid users` gate.
     pub fn guests_admitted(&self) -> bool {
         self.guest_ok && self.valid_users.is_empty()
     }
 
-    /// Anyone on the network can write without authenticating: the share is
-    /// writable, or the guest account is in `write list`.
     pub fn guest_writable(&self) -> bool {
         self.guests_admitted() && (self.writeable || self.write_list.contains(&self.guest_account))
     }

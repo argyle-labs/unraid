@@ -1,17 +1,6 @@
-//! `unraid.parity.control` — start, pause, resume or cancel a parity check
-//! through the Unraid GraphQL `parityCheck { ... }` mutations.
-//!
-//! Pausing is the immediate relief when a check starves share I/O. Dry-run
-//! by default, admin required for both (see [`crate::authz`]).
-//! `start` is a read-only check; writing parity corrections is the separate
-//! `start_correcting` action, so an invalid action/flag combination cannot be
-//! expressed and is rejected when the arguments are parsed, dry run included.
-
 use plugin_toolkit::clap;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{Value, json};
-
-use crate::tools::surface_client;
 
 #[derive(
     clap::ValueEnum,
@@ -27,9 +16,7 @@ use crate::tools::surface_client;
 #[serde(crate = "plugin_toolkit::serde", rename_all = "snake_case")]
 #[schemars(crate = "plugin_toolkit::schemars")]
 pub enum ParityAction {
-    /// Start a read-only parity check.
     Start,
-    /// Start a check that writes corrections to parity.
     StartCorrecting,
     Pause,
     Resume,
@@ -37,7 +24,6 @@ pub enum ParityAction {
 }
 
 impl ParityAction {
-    /// The `ParityCheckMutations` field this action calls.
     pub fn field(self) -> &'static str {
         match self {
             Self::Start | Self::StartCorrecting => "start",
@@ -48,7 +34,6 @@ impl ParityAction {
     }
 }
 
-/// GraphQL document and variables for `action`.
 pub(crate) fn request(action: ParityAction) -> (String, Value) {
     match action {
         ParityAction::Start | ParityAction::StartCorrecting => (
@@ -66,9 +51,6 @@ pub(crate) fn request(action: ParityAction) -> (String, Value) {
     }
 }
 
-/// The mutation's JSON result from `data`. It is a free-form JSON scalar, so
-/// only the shapes that mean failure are rejected: missing/null, or `false`.
-/// GraphQL errors are already `Err` from the client.
 pub(crate) fn mutation_result(data: &Value, action: ParityAction) -> Result<Value> {
     match &data["parityCheck"][action.field()] {
         Value::Null => bail!(
@@ -80,27 +62,21 @@ pub(crate) fn mutation_result(data: &Value, action: ParityAction) -> Result<Valu
     }
 }
 
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(args, rename_all = "camelCase")]
 pub struct UnraidParityControlArgs {
     #[orca(
         description = "Required. One of `start`, `start_correcting`, `pause`, `resume` or `cancel`."
     )]
     #[arg(long, value_enum)]
-    #[serde(default)]
+    #[orca(default)]
     pub action: Option<ParityAction>,
     #[orca(description = "Registered unraid endpoint; optional when exactly one is registered.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub endpoint: Option<String>,
-    #[orca(description = "Apply the change. Without it the call only reports what it would do.")]
-    #[arg(long, default_value_t = false)]
-    #[serde(default)]
-    pub execute: bool,
 }
 
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase")]
 pub struct ParityControlOutput {
     #[orca(description = "The parity action requested.")]
     pub action: ParityAction,
@@ -112,13 +88,12 @@ pub struct ParityControlOutput {
     pub executed: bool,
 }
 
-#[orca_tool(
+#[orca::tool(
     id = "01a2924d-bf18-7036-89d6-448d19bc9981",
     domain = "unraid",
     verb = "parity.control",
     role = "admin",
-    execute_gated = false,
-    description = "Control a parity check. Dry-run unless `execute: true`; admin is required for both."
+    description = "Control a parity check. Admin is required, dry run included."
 )]
 pub(crate) async fn unraid_parity_control(
     args: UnraidParityControlArgs,
@@ -129,14 +104,14 @@ pub(crate) async fn unraid_parity_control(
         anyhow!("`action` is required: start, start_correcting, pause, resume or cancel")
     })?;
     let (doc, vars) = request(action);
-    if !args.execute {
+    if ctx.dry_run() {
         return Ok(ParityControlOutput {
             action,
             result: vars,
             executed: false,
         });
     }
-    let client = surface_client(args.endpoint, None, None, None).await?;
+    let client = crate::instance::client(args.endpoint).await?;
     let data = client.mutate_raw(&doc, vars).await?;
     Ok(ParityControlOutput {
         result: mutation_result(&data, action)?,
@@ -204,7 +179,6 @@ mod tests {
         let args = || UnraidParityControlArgs {
             action: Some(ParityAction::Pause),
             endpoint: None,
-            execute: false,
         };
         for role in [Some("user"), None] {
             let ctx = crate::authz::test_ctx(role);
@@ -212,7 +186,8 @@ mod tests {
                 plugin_toolkit::reactor::block_on(unraid_parity_control(args(), &ctx)).unwrap_err();
             assert!(e.to_string().contains("unraid.parity.control: "), "{e}");
         }
-        let ctx = crate::authz::test_ctx(Some("admin"));
+        let mut ctx = crate::authz::test_ctx(Some("admin"));
+        ctx.set_dry_run(true);
         let out = plugin_toolkit::reactor::block_on(unraid_parity_control(args(), &ctx)).unwrap();
         assert!(!out.executed);
         let mut missing = args();

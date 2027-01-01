@@ -1,26 +1,6 @@
-//! Dynamic (subprocess) entrypoint for the unraid plugin.
-//!
-//! unraid is a **hybrid** plugin: the `unraid.` tool surface (the `schema` tool,
-//! the `docker.*` adoption verbs, and the auto-generated `#[orca_tool]` GraphQL
-//! operation surface) PLUS typed domain facets — a `topology` collector (docker
-//! workloads per host), a `diagnostics` provider (power-loss shutdown/logging
-//! checks), a `ups` provider (apcupsd via the GraphQL API), a `permissions`
-//! provider (share-permission introspection for `/mnt/user`), and a
-//! `backup_kind` backend (`unraid-config`, flash config capture/restore). All
-//! are composed on the [`Plugin`] builder, which emits the combined
-//! `backends()` payload and the single wire dispatch — the plugin hand-writes
-//! no op-string routing. The plugin is a `[[bin]]`, owns no runtime, and
-//! reaches orca only through the socket.
-//!
-//! `unraid --privileged-op` is a separate one-shot mode: orca's privileged seam
-//! (orca#762) runs it as root with one `{op, payload}` request on stdin; it
-//! re-validates and runs that single op and prints a JSON reply.
-
 plugin_toolkit::instrument::bootstrap!();
 
-use plugin_toolkit::plugin::Plugin;
-
-use unraid as _;
+use plugin_toolkit::plugin::PluginServer;
 
 fn main() -> plugin_toolkit::anyhow::Result<()> {
     use unraid::docker_adopt::privileged;
@@ -31,8 +11,9 @@ fn main() -> plugin_toolkit::anyhow::Result<()> {
         println!("{}", plugin_toolkit::serde_json::to_string(&reply)?);
         std::process::exit(if reply.ok { 0 } else { 1 });
     }
-    Plugin::named("unraid")
+    PluginServer::named("unraid", plugin_toolkit::plugin_version!())
         .tools(["unraid."])
+        .instance_config::<unraid::instance::UnraidInstance>()
         .topology(unraid::topology::UnraidTopology)
         .unit(unraid::unit_provider::UnraidUnitProvider)
         .diagnostics(unraid::registration::UnraidDiagnostics)
@@ -44,37 +25,4 @@ fn main() -> plugin_toolkit::anyhow::Result<()> {
             Box::new(unraid::registration::backup_dispatcher),
         )
         .serve()
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn every_hand_written_tool_is_linked() {
-        let linked: Vec<&str> = plugin_toolkit::tool_registry::registered_tools()
-            .iter()
-            .map(|t| t.name())
-            .collect();
-        for verb in [
-            "create",
-            "update",
-            "delete",
-            "schema",
-            "docker.adopt",
-            "docker.container.delete",
-            "docker.set_icon",
-            "docker.status",
-            "host.settings.set",
-            "nfs.fsids",
-            "parity.control",
-            "share.cache",
-            "smb.share.set",
-            "vm.autostart",
-            "vm.availability",
-            "vm.power",
-            "vm.xml",
-        ] {
-            let name = format!("unraid.{verb}");
-            assert!(linked.contains(&name.as_str()), "{name} not linked");
-        }
-    }
 }

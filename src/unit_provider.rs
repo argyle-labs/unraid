@@ -1,19 +1,19 @@
 use plugin_toolkit::anyhow::{self, Result, anyhow, bail};
 use plugin_toolkit::contract::BoxFuture;
 use plugin_toolkit::contract::unit::{
-    ActionDecl, ActionOutcome, DeleteArgs, DetailArgs, ItemOutcome, ItemsOutcome, KindDeclaration,
-    ListArgs, UnitDescriptor, UnitId, UnitProvider, UpdateArgs, Verb, VerbArgs, VerbDecl,
+    ActionDecl, ActionOutcome, DetailArgs, ItemOutcome, ItemsOutcome, KindDeclaration, ListArgs,
+    UnitDeleteArgs, UnitDescriptor, UnitId, UnitProvider, UpdateArgs, Verb, VerbArgs, VerbDecl,
     VerbOutcome,
 };
-use plugin_toolkit::prelude::orca_struct;
+use plugin_toolkit::prelude::orca;
 use plugin_toolkit::schemars::{JsonSchema, schema_for};
 use plugin_toolkit::secrets;
 use plugin_toolkit::serde::{Deserialize, Serialize};
 use plugin_toolkit::serde_json::{self, Value, json};
 
 use crate::Client;
-use crate::endpoint::{EndpointRow, endpoint_db};
 use crate::generated::v7_3_1::docker_containers::DockerContainersDockerContainers as Container;
+use crate::instance::{self, Instance};
 
 const KIND: &str = "container";
 const MANAGER: &str = "unraid";
@@ -59,10 +59,8 @@ pub(crate) const MAX_AUTOSTART_WAIT: i64 = 3600;
 #[serde(crate = "plugin_toolkit::serde", deny_unknown_fields)]
 #[schemars(crate = "plugin_toolkit::schemars")]
 pub struct ActionPayload {
-    /// Act on a protected container.
     #[serde(default)]
     pub force: bool,
-    /// Return the plan and change nothing. Omitted, applies.
     #[serde(default, rename = "dryRun", alias = "dry_run")]
     pub dry_run: bool,
 }
@@ -71,15 +69,11 @@ pub struct ActionPayload {
 #[serde(crate = "plugin_toolkit::serde", deny_unknown_fields)]
 #[schemars(crate = "plugin_toolkit::schemars")]
 pub struct AutostartPayload {
-    /// Start the container at boot.
     pub enabled: bool,
-    /// Disable autostart on a protected container.
     #[serde(default)]
     pub force: bool,
-    /// Seconds (0..=3600) to wait after starting it; omitted keeps the current value.
     #[serde(default)]
     pub wait: Option<i64>,
-    /// Return the plan and change nothing. Omitted, applies.
     #[serde(default, rename = "dryRun", alias = "dry_run")]
     pub dry_run: bool,
 }
@@ -88,13 +82,10 @@ pub struct AutostartPayload {
 #[serde(crate = "plugin_toolkit::serde", deny_unknown_fields)]
 #[schemars(crate = "plugin_toolkit::schemars")]
 pub struct RemovePayload {
-    /// Also remove the container's image; refused while another container uses it.
     #[serde(default, rename = "withImage")]
     pub with_image: bool,
-    /// Act on a protected container.
     #[serde(default)]
     pub force: bool,
-    /// Return the plan and change nothing. Omitted, applies.
     #[serde(default, rename = "dryRun", alias = "dry_run")]
     pub dry_run: bool,
 }
@@ -788,7 +779,7 @@ pub(crate) async fn delete_with(
     client: &Client,
     endpoint: &str,
     protected: &[String],
-    args: DeleteArgs,
+    args: UnitDeleteArgs,
 ) -> Result<VerbOutcome> {
     let all = containers(client).await?;
     let c = resolve(&all, &args.id.id)?;
@@ -803,8 +794,7 @@ pub(crate) async fn delete_with(
     Ok(plan(id, text))
 }
 
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase")]
 pub struct ContainerDeleteOutput {
     #[orca(description = "The container's Unraid id.")]
     pub id: String,
@@ -818,31 +808,6 @@ pub struct ContainerDeleteOutput {
     pub plan: String,
     #[orca(description = "The container was removed by this call; false for a dry run.")]
     pub executed: bool,
-}
-
-pub(crate) async fn container_delete_with(
-    client: &Client,
-    endpoint: &str,
-    protected: &[String],
-    name: &str,
-    force: bool,
-    dry_run: bool,
-) -> Result<ContainerDeleteOutput> {
-    let all = containers(client).await?;
-    let c = resolve(&all, name)?;
-    refuse_orca(c)?;
-    warn_unmatched(endpoint, &all, protected);
-    let protected_by = protected_match(c, protected);
-    container_delete_in(
-        client,
-        &all,
-        c,
-        protected_by.as_deref(),
-        false,
-        force,
-        dry_run,
-    )
-    .await
 }
 
 async fn container_delete_in(
@@ -940,13 +905,14 @@ pub(crate) async fn items_with(client: &Client, endpoint: &str) -> Result<Vec<It
 }
 
 async fn client_for(endpoint: &str) -> Result<Client> {
-    let row: EndpointRow = endpoint_db::get(endpoint)?
+    let row: Instance = instance::named(endpoint)
+        .ok()
         .ok_or_else(|| anyhow!("no unraid endpoint named `{endpoint}`"))?;
-    Ok(Client::new(crate::endpoint::resolve_config(&row).await?))
+    Ok(Client::new(crate::instance::resolve_config(&row).await?))
 }
 
 async fn enabled_endpoints() -> Result<Vec<String>> {
-    Ok(endpoint_db::list()?
+    Ok(instance::all()?
         .into_iter()
         .filter(|e| e.enabled)
         .map(|e| e.name)
@@ -991,7 +957,7 @@ impl UnraidUnitProvider {
         update_with(&client, &endpoint, &endpoint_protected(&endpoint)?, args).await
     }
 
-    async fn delete(&self, args: DeleteArgs) -> Result<VerbOutcome> {
+    async fn delete(&self, args: UnitDeleteArgs) -> Result<VerbOutcome> {
         plugin_toolkit::authz::require_caller_admin(
             "unraid container delete",
             args.caller.as_ref(),

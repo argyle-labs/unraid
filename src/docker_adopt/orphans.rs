@@ -1,16 +1,9 @@
-//! Which leftovers an adopt may remove: the container's own anonymous
-//! volumes and image once unused, its compose network, and its compose stack
-//! directory. Nothing outside what the container owned is ever a candidate.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use super::inspect::{COMPOSE_PROJECT, COMPOSE_WORKING_DIR, ContainerInspect, VolumeInspect};
 
-/// Stack roots a compose working dir may be retired from, besides those
-/// listed one per line in [`STACKS_ROOTS_FILE`].
 pub const DEFAULT_STACKS_ROOTS: &[&str] = &["/opt/stacks", "/mnt/user/appdata/dockge/stacks"];
-/// Root-owned (flash) list of extra stack roots, readable by both sides.
 pub const STACKS_ROOTS_FILE: &str = "/boot/config/plugins/orca/unraid-stacks-roots";
 pub const COMPOSE_FILES: &[&str] = &[
     "compose.yaml",
@@ -32,10 +25,6 @@ pub fn stacks_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// The `/mnt/user` path for a pool or `user0` path to the same share
-/// (`/mnt/cache/appdata/x` → `/mnt/user/appdata/x`), so binds compare by share.
-/// A bare `/mnt/<x>` is kept: it may be a pool root or any other mount point
-/// (e.g. a remote backup target), and only a share path can be aliased.
 pub fn share_alias(p: &Path) -> PathBuf {
     let mut c = p.components();
     let (Some(Component::RootDir), Some(Component::Normal(mnt)), Some(Component::Normal(pool))) =
@@ -56,8 +45,6 @@ pub fn share_alias(p: &Path) -> PathBuf {
     Path::new("/mnt/user").join(c.as_path())
 }
 
-/// Bind sources of any container that lie under `dir`, comparing shares by
-/// their `/mnt/user` alias.
 pub fn binds_under(dir: &Path, all: &[ContainerInspect]) -> BTreeSet<String> {
     let dir = share_alias(dir);
     all.iter()
@@ -67,7 +54,6 @@ pub fn binds_under(dir: &Path, all: &[ContainerInspect]) -> BTreeSet<String> {
         .collect()
 }
 
-/// Bind sources of any container that contain `path` or lie inside it.
 pub fn binds_overlapping(path: &Path, all: &[ContainerInspect]) -> BTreeSet<String> {
     let path = share_alias(path);
     all.iter()
@@ -80,7 +66,6 @@ pub fn binds_overlapping(path: &Path, all: &[ContainerInspect]) -> BTreeSet<Stri
         .collect()
 }
 
-/// Containers attached to `network`, in any state.
 pub fn network_users(network: &str, all: &[ContainerInspect]) -> Vec<String> {
     all.iter()
         .filter(|c| {
@@ -94,7 +79,6 @@ pub fn network_users(network: &str, all: &[ContainerInspect]) -> Vec<String> {
         .collect()
 }
 
-/// The container's anonymous volumes (by docker's anonymous-volume label).
 pub fn own_anonymous_volumes(
     c: &ContainerInspect,
     volumes: &BTreeMap<String, VolumeInspect>,
@@ -106,7 +90,6 @@ pub fn own_anonymous_volumes(
         .collect()
 }
 
-/// Candidates no container mounts any more.
 pub fn unmounted(candidates: &[String], all: &[ContainerInspect]) -> Vec<String> {
     let in_use: BTreeSet<&str> = all
         .iter()
@@ -120,21 +103,15 @@ pub fn unmounted(candidates: &[String], all: &[ContainerInspect]) -> Vec<String>
         .collect()
 }
 
-/// The compose resources an adopted container leaves behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComposeLeftovers {
     pub project: String,
-    /// `<project>_default`, if that is the network the container used.
     pub network: Option<String>,
-    /// Why the container cannot leave its compose network.
     pub network_blocker: Option<String>,
-    /// The stack directory and its retire target, when it may be retired.
     pub retire: Option<(PathBuf, PathBuf)>,
-    /// Why the stack directory is kept, when it is.
     pub keep_reason: Option<String>,
 }
 
-/// Whether a compose file's content names `project` (or the directory does).
 pub fn compose_matches(dir: &Path, project: &str, compose: &str) -> bool {
     let by_dir = dir.file_name().and_then(|b| b.to_str()) == Some(project);
     let by_name = compose.lines().any(|l| {
@@ -145,9 +122,6 @@ pub fn compose_matches(dir: &Path, project: &str, compose: &str) -> bool {
     by_dir || by_name
 }
 
-/// Compose leftovers for `c`, judged against every container on the host
-/// (`all`, which may include `c`). `compose_file` is the content of the
-/// stack's compose file, if one exists.
 pub fn compose_leftovers(
     c: &ContainerInspect,
     all: &[ContainerInspect],
@@ -229,7 +203,6 @@ pub fn compose_leftovers(
     })
 }
 
-/// `/x/stacks/<dir>` → `/x/stacks-retired/<name>-compose-<date>`.
 pub fn retire_target(dir: &Path, name: &str, date: &str) -> Option<PathBuf> {
     let stacks = dir.parent()?;
     let stacks_name = stacks.file_name()?.to_str()?;
@@ -240,8 +213,6 @@ pub fn retire_target(dir: &Path, name: &str, date: &str) -> Option<PathBuf> {
     )
 }
 
-/// Per-volume folder name under `/mnt/user/appdata/<name>/`. Drops a
-/// `<name>`/`<project>` prefix; collisions get a numeric suffix.
 pub fn appdata_suffixes(name: &str, project: Option<&str>, volumes: &[String]) -> Vec<String> {
     let mut used = BTreeSet::new();
     let mut out = Vec::new();

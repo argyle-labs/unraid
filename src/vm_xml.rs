@@ -1,12 +1,3 @@
-//! `unraid.vm.xml` — export libvirt domain XML for backup.
-//!
-//! VM definitions live in `libvirt.img`, outside the `unraid-config` backup,
-//! so this returns each definition with its checksum for orca to store.
-//! Admin-only. Secrets are removed (see [`redact`]), so a restored
-//! VM needs them set again. Reads directly when permitted, otherwise through
-//! [`PrivilegedOp::ReadVmXml`], which redacts as root so raw XML never leaves
-//! it; changes nothing.
-
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -22,27 +13,19 @@ use crate::vm_inventory::inventory;
 
 pub(crate) const QEMU_DIR: &str = "/etc/libvirt/qemu";
 
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(args, rename_all = "camelCase")]
 pub struct UnraidVmXmlArgs {
     #[orca(description = "Export only this VM; all defined VMs when omitted.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub vm: Option<String>,
 }
 
-/// Attributes removed from every element, matched on the local name so
-/// namespaced keys are caught too.
 const SECRET_ATTRS: &[&str] = &["passwd", "password"];
-/// Elements whose every attribute but `type` is a credential or a reference
-/// to one (libvirt `<auth username=…>`, `<secret uuid=…|usage=…>`).
 const SECRET_ELEMENTS: &[&str] = &["auth", "secret"];
-/// Inline credentials in URLs and option strings.
 const SECRET_VALUE_MARKERS: &[&str] = &["password=", "token=", "secret="];
 
-#[orca_struct]
-#[orca(description = "XML with its secrets removed.")]
-#[derive(PartialEq)]
+#[orca::object(description = "XML with its secrets removed.", partial_eq)]
 pub struct Redacted {
     pub xml: String,
     #[orca(description = "True when anything was removed.")]
@@ -53,10 +36,7 @@ fn is_secret(element: &str, attr: &str, value: &str, in_cmdline: bool) -> bool {
     let lower = value.to_ascii_lowercase();
     SECRET_ATTRS.contains(&attr)
         || (SECRET_ELEMENTS.contains(&element) && attr != "type")
-        // `<source query=…>` is a network disk URL query, which can carry auth.
         || (element == "source" && attr == "query")
-        // `<qemu:arg value=…>` / `<qemu:env value=…>` pass raw QEMU options,
-        // which can carry passwords.
         || (in_cmdline && attr == "value")
         || SECRET_VALUE_MARKERS.iter().any(|m| lower.contains(m))
 }
@@ -81,7 +61,6 @@ fn strip(e: &BytesStart, in_cmdline: bool, hit: &mut bool) -> Result<BytesStart<
     Ok(out)
 }
 
-/// Text of these elements is a credential or free-form host data.
 fn drops_text(open: &[String]) -> bool {
     match open {
         [.., last] if last == "cookie" => true,
@@ -90,12 +69,6 @@ fn drops_text(open: &[String]) -> bool {
     }
 }
 
-/// Remove secrets, by a real XML tokenizer: console passwords,
-/// `<auth>`/`<secret>` references, `qemu:commandline` values, network disk
-/// queries, inline `password=`/`token=`/`secret=` values, `<cookie>` and
-/// `<oemStrings><entry>` text and the whole `<metadata>` subtree (arbitrary
-/// application data). Unparseable XML is an error, never returned
-/// unredacted. Unchanged input is returned byte for byte.
 pub(crate) fn redact(xml: &str) -> Result<Redacted> {
     let mut reader = Reader::from_str(xml);
     let mut writer = Writer::new(Vec::with_capacity(xml.len()));
@@ -168,9 +141,7 @@ pub(crate) fn redact(xml: &str) -> Result<Redacted> {
     })
 }
 
-#[orca_struct]
-#[derive(PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase", partial_eq)]
 pub struct VmXml {
     pub name: String,
     pub autostart: bool,
@@ -181,13 +152,11 @@ pub struct VmXml {
     pub redacted: bool,
 }
 
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase")]
 pub struct VmXmlOutput {
     pub vms: Vec<VmXml>,
 }
 
-/// Names to export: `only` (validated, must be defined) or every defined VM.
 pub(crate) fn select(qemu_dir: &str, only: Option<&str>) -> Result<Vec<(String, bool)>> {
     let all: Vec<(String, bool)> = inventory(qemu_dir)
         .map_err(|e| anyhow!(e))?
@@ -207,7 +176,6 @@ pub(crate) fn select(qemu_dir: &str, only: Option<&str>) -> Result<Vec<(String, 
     }
 }
 
-/// `Ok(None)` when the file needs root to read.
 pub(crate) fn read_direct(qemu_dir: &str, name: &str) -> Result<Option<String>> {
     match fs::read_to_string(Path::new(qemu_dir).join(format!("{name}.xml"))) {
         Ok(x) => Ok(Some(x)),
@@ -226,7 +194,6 @@ pub(crate) fn entry(name: String, autostart: bool, r: Redacted) -> VmXml {
     }
 }
 
-/// [`PrivilegedOp::ReadVmXml`]'s root side: read and redact before replying.
 pub(crate) fn read_redacted_as_root(name: &str) -> Result<String> {
     use crate::docker_adopt::safefs;
     validate_vm_name(name)?;
@@ -237,7 +204,7 @@ pub(crate) fn read_redacted_as_root(name: &str) -> Result<String> {
     Ok(plugin_toolkit::serde_json::to_string(&redact(&raw)?)?)
 }
 
-#[orca_tool(
+#[orca::tool(
     id = "01a2924d-bf18-7cf9-96e8-1942e8cedc78",
     domain = "unraid",
     verb = "vm.xml",

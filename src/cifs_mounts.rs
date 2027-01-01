@@ -1,12 +1,3 @@
-//! Read-only check that CIFS/SMB mounts can write names with SMB-reserved
-//! characters (`:` `?` `*` `<` `>` `|` `"`).
-//!
-//! The Linux CIFS client remaps those characters when mounted with
-//! `mapposix` (SFM private-range mapping) or `mapchars` (SFU mapping), or when
-//! SMB3 POSIX extensions (`posix`) are negotiated. With any of them such names
-//! write correctly, so app warnings about them are false alarms; without, the
-//! writes fail. Reads the mount table only.
-
 use plugin_toolkit::contract::diagnostics::{Finding, Severity};
 
 use crate::checks::finding;
@@ -29,7 +20,6 @@ fn has_opt(m: &MountEntry, opt: &str) -> bool {
     m.options.iter().any(|o| o == opt)
 }
 
-/// Whether reserved characters survive on this mount.
 pub(crate) fn maps_reserved_chars(m: &MountEntry) -> bool {
     has_opt(m, "mapposix") || has_opt(m, "mapchars") || (has_opt(m, "posix") && is_smb3(m))
 }
@@ -130,10 +120,16 @@ mod tests {
         let r = FakeRoot::new("cifs");
         r.write_mounts("mounts", MOUNTS);
         let f = check(&format!("{}/mounts", r.str()));
-        let ok = f.iter().find(|f| f.id == "cifs-mapposix").unwrap();
+        let ok = f
+            .iter()
+            .find(|f| crate::checks::id(f) == "cifs-mapposix")
+            .unwrap();
         assert_eq!(ok.severity, Severity::Ok);
         assert!(ok.detail.contains("//willow/data"));
-        let bad = f.iter().find(|f| f.id == "cifs-no-mapposix").unwrap();
+        let bad = f
+            .iter()
+            .find(|f| crate::checks::id(f) == "cifs-no-mapposix")
+            .unwrap();
         assert_eq!(bad.severity, Severity::Warn);
         assert!(bad.detail.contains("//maple/My Share"));
         assert!(bad.detail.contains("//loki/y"));

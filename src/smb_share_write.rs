@@ -1,19 +1,3 @@
-//! `unraid.smb.share.set` — set a user share's SMB security and user lists.
-//!
-//! An SMB share lives in two places that must agree:
-//! `/boot/config/shares/<name>.cfg` (persistent intent) and the live `[<name>]` section of `/etc/samba/smb-shares.conf`. [`apply_in`] writes
-//! the cfg first, then only the access keys of the existing section (every
-//! other line is kept), then reloads smbd; if the conf write or the reload
-//! fails, both files are put back as they were. A share with no live section
-//! is refused: rendering a whole section is Unraid's job. emhttp regenerates
-//! `smb-shares.conf` from the cfgs (e.g. on array start or a share edit in the
-//! web UI); the cfg is written first, so a regeneration settles on the same
-//! settings.
-//!
-//! Dry-run by default, admin required for both (see [`crate::authz`]). Both
-//! files are root-only, so the write runs as [`PrivilegedOp::SetSmbShare`],
-//! which re-validates everything.
-
 use std::future::Future;
 use std::path::Path;
 
@@ -26,7 +10,6 @@ use crate::exports::UnraidExports;
 use crate::smb_shares::SHARES_CONF;
 
 const SMBCONTROL: &str = "/usr/bin/smbcontrol";
-/// Bounds the request (and the conf line it renders) per list.
 pub(crate) const MAX_USERS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +38,6 @@ impl Security {
     }
 }
 
-/// User names as Unraid creates them: a lowercase letter, then lowercase
-/// letters, digits, '_', '-' or '.'.
 pub(crate) fn validate_user(u: &str) -> Result<()> {
     let ok = u.len() <= 32
         && u.bytes().next().is_some_and(|c| c.is_ascii_lowercase())
@@ -69,9 +50,6 @@ pub(crate) fn validate_user(u: &str) -> Result<()> {
     Ok(())
 }
 
-/// Unraid share names may contain spaces. Anything that would escape the cfg
-/// file name or the `[name]` header (separators, brackets, quotes, control
-/// characters, a leading dot) is refused.
 pub(crate) fn validate_share_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 64
@@ -86,8 +64,6 @@ pub(crate) fn validate_share_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// One validated change; built identically on both sides of the privilege
-/// boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SmbShareRequest {
     pub share: String,
@@ -144,7 +120,6 @@ impl SmbShareRequest {
         ]
     }
 
-    /// The access lines the `[share]` section gets, Unraid's mapping of each mode.
     pub fn access_lines(&self) -> Vec<String> {
         let (read, write) = (&self.read_list, &self.write_list);
         let mut v = Vec::new();
@@ -176,10 +151,6 @@ impl SmbShareRequest {
     }
 }
 
-/// Every key that grants or restricts access or visibility, in
-/// [`normalize_key`] form (Samba ignores case, spaces and `_` in names, and
-/// accepts synonyms); all are replaced so no stale line can contradict the
-/// requested mode.
 const ACCESS_KEYS: &[&str] = &[
     "public",
     "guestok",
@@ -208,9 +179,6 @@ fn normalize_key(k: &str) -> String {
         .collect()
 }
 
-/// Replace the access keys of `[share]` (matched case-insensitively, as Samba
-/// does) in `conf`, keeping every other line. A trailing `\` continues a
-/// line, so a removed key's continuation lines go with it.
 pub(crate) fn rewrite_section(conf: &str, share: &str, access: &[String]) -> Result<String> {
     let header = share.to_ascii_lowercase();
     let mut out: Vec<String> = Vec::new();
@@ -251,17 +219,12 @@ pub(crate) fn rewrite_section(conf: &str, share: &str, access: &[String]) -> Res
     Ok(s)
 }
 
-/// Permission bits of `path` (not following a symlink), to write it back with.
 fn file_mode(path: &Path) -> Result<u32> {
     use std::os::unix::fs::PermissionsExt;
     let m = std::fs::symlink_metadata(path).map_err(|e| anyhow!("stat {}: {e}", path.display()))?;
     Ok(m.permissions().mode() & 0o7777)
 }
 
-/// Apply `req` to the cfg at `cfg` and the conf at `conf`, then `reload`.
-/// The Unraid GraphQL API has no share mutation, so both files are edited.
-/// Nothing is written until both new contents are computed; both files keep
-/// their modes; a failed conf write or reload restores both files.
 pub(crate) async fn apply_in<F, Fut>(
     cfg: &Path,
     conf: &Path,
@@ -305,14 +268,12 @@ where
     Ok(access)
 }
 
-/// `smbcontrol smbd reload-config`, run as root by the privileged op.
 pub(crate) async fn reload_smbd() -> Result<()> {
     host::run(SMBCONTROL, &["smbd", "reload-config"]).await?;
     Ok(())
 }
 
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(args, rename_all = "camelCase")]
 pub struct UnraidSmbShareSetArgs {
     #[orca(description = "User share name (`/mnt/user/<share>`); may contain spaces.")]
     #[arg(long)]
@@ -322,20 +283,15 @@ pub struct UnraidSmbShareSetArgs {
     pub security: String,
     #[orca(description = "Read-only users (private only).")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub read_list: Vec<String>,
     #[orca(description = "Users with write access (secure and private).")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub write_list: Vec<String>,
-    #[orca(description = "Apply the change. Without it the call only reports what it would do.")]
-    #[arg(long, default_value_t = false)]
-    #[serde(default)]
-    pub execute: bool,
 }
 
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase")]
 pub struct SmbShareSetOutput {
     #[orca(description = "The user share.")]
     pub share: String,
@@ -349,7 +305,6 @@ pub struct SmbShareSetOutput {
     pub executed: bool,
 }
 
-/// The validated request and the privileged op that applies it.
 pub(crate) fn op_for(args: &UnraidSmbShareSetArgs) -> Result<(SmbShareRequest, PrivilegedOp)> {
     let req = SmbShareRequest::new(
         &args.share,
@@ -366,9 +321,6 @@ pub(crate) fn op_for(args: &UnraidSmbShareSetArgs) -> Result<(SmbShareRequest, P
     Ok((req, op))
 }
 
-/// Validate `args` and check the share has a section in the live table at
-/// `conf` (world-readable), so a missing section fails in the dry run rather
-/// than only once root runs the write.
 pub(crate) fn plan_in(
     conf: &Path,
     args: &UnraidSmbShareSetArgs,
@@ -380,14 +332,13 @@ pub(crate) fn plan_in(
     Ok((req, op))
 }
 
-#[orca_tool(
+#[orca::tool(
     id = "01a2924d-bf19-7fc6-958b-ea181bf47ccd",
     domain = "unraid",
     verb = "smb.share.set",
     role = "admin",
-    execute_gated = false,
     reaches = ["privileged.apply"],
-    description = "Set an SMB share's security and user lists. Dry-run unless `execute: true`; admin is required for both."
+    description = "Set an SMB share's security and user lists. Admin is required, dry run included."
 )]
 pub(crate) async fn unraid_smb_share_set(
     args: UnraidSmbShareSetArgs,
@@ -395,7 +346,7 @@ pub(crate) async fn unraid_smb_share_set(
 ) -> Result<SmbShareSetOutput> {
     require_admin("unraid.smb.share.set", ctx)?;
     let (req, op) = plan_in(Path::new(SHARES_CONF), &args)?;
-    let applied = if args.execute {
+    let applied = if !ctx.dry_run() {
         let runner =
             privileged::runner().ok_or_else(|| anyhow!(privileged::missing_runner_blocker()))?;
         runner.run(&op).await?
@@ -407,7 +358,7 @@ pub(crate) async fn unraid_smb_share_set(
         security: args.security,
         access: req.access_lines(),
         applied,
-        executed: args.execute,
+        executed: !ctx.dry_run(),
     })
 }
 
@@ -665,7 +616,6 @@ mod tests {
             security: sec.into(),
             read_list: s(r),
             write_list: vec![],
-            execute: false,
         };
         assert!(op_for(&args("../x", "public", &[])).is_err());
         assert!(op_for(&args("Data", "secure", &["a"])).is_err());
@@ -698,7 +648,6 @@ mod tests {
                 security: "secure".into(),
                 read_list: vec![],
                 write_list: s(&["scott"]),
-                execute: false,
             };
             let ctx = crate::authz::test_ctx(role);
             let e =
@@ -716,7 +665,6 @@ mod tests {
             security: "secure".into(),
             read_list: vec![],
             write_list: s(&["scott"]),
-            execute: false,
         };
         let (req, _) = plan_in(&conf, &args("Data")).unwrap();
         assert!(

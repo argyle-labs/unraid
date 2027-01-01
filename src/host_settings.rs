@@ -1,7 +1,3 @@
-//! Read-only report of Unraid host identity and time settings from `ident.cfg`,
-//! with stable `key=value` text so orca can compare hosts for drift.
-//! `NAME`/`COMMENT`/`SYS_MODEL` can only be changed with the array stopped.
-
 use std::fs;
 
 use plugin_toolkit::contract::diagnostics::{Finding, Severity};

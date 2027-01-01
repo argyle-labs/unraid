@@ -1,19 +1,7 @@
-//! `unraid.host.settings.set` — change server identity and time settings
-//! through the Unraid GraphQL API.
-//!
-//! Identity (`name`/`comment`/`sysModel`) can only change while the array is
-//! STOPPED; that is checked live before the mutation and refused otherwise.
-//! The identity mutation sets all three fields at once, so fields not given
-//! are filled from the current values rather than sent as null.
-//! Time settings (timezone, NTP) have no precondition. Dry-run by default,
-//! admin required for both (see [`crate::authz`]). Mutation documents stay
-//! out of `queries/`, where every operation auto-surfaces as an ungated tool.
-
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{Map, Value, json};
 
 use crate::generated::v7_3_1::array_status::ArrayState;
-use crate::tools::surface_client;
 
 const IDENTITY_DOC: &str = "mutation SetIdentity($name: String!, $comment: String, $sysModel: String) \
      { updateServerIdentity(name: $name, comment: $comment, sysModel: $sysModel) { name comment } }";
@@ -25,43 +13,37 @@ const CURRENT_TIME_DOC: &str = "query CurrentTime { systemTime { timeZone useNtp
 const TIME_DOC: &str = "mutation SetTime($input: UpdateSystemTimeInput!) \
      { updateSystemTime(input: $input) { timeZone useNtp ntpServers } }";
 
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(args, rename_all = "camelCase")]
 pub struct UnraidHostSettingsSetArgs {
     #[orca(description = "Server name. Needs the array stopped.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub name: Option<String>,
     #[orca(description = "Server description. Needs the array stopped.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub comment: Option<String>,
     #[orca(description = "Server model. Needs the array stopped.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub sys_model: Option<String>,
     #[orca(description = "IANA timezone, e.g. `America/Los_Angeles`.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub time_zone: Option<String>,
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub use_ntp: Option<bool>,
     #[orca(description = "Up to four NTP servers.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub ntp_servers: Option<Vec<String>>,
     #[orca(description = "Registered unraid endpoint; optional when exactly one is registered.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub endpoint: Option<String>,
-    #[orca(description = "Apply the change. Without it the call only reports what it would do.")]
-    #[arg(long, default_value_t = false)]
-    #[serde(default)]
-    pub execute: bool,
 }
 
-/// Requested identity fields; `None` keeps the current value.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct IdentityChange {
     pub name: Option<String>,
@@ -72,12 +54,9 @@ pub(crate) struct IdentityChange {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Plan {
     pub identity: Option<IdentityChange>,
-    /// `input` for [`TIME_DOC`].
     pub time: Option<Value>,
 }
 
-/// Unraid's server-name rule: 1-15 letters, digits, '.' or '-', not
-/// starting or ending with '.' or '-'.
 pub(crate) fn validate_server_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 15
@@ -95,7 +74,6 @@ pub(crate) fn validate_server_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// An IP address or an RFC 1123 hostname.
 pub(crate) fn validate_ntp_server(s: &str) -> Result<()> {
     if s.parse::<std::net::IpAddr>().is_ok() {
         return Ok(());
@@ -120,7 +98,6 @@ pub(crate) fn plan(a: &UnraidHostSettingsSetArgs) -> Result<Plan> {
     if let Some(n) = &a.name {
         validate_server_name(n)?;
     }
-    // Both land in ident.cfg, a line-based file.
     for (field, v) in [("comment", &a.comment), ("sysModel", &a.sys_model)] {
         if v.as_deref()
             .is_some_and(|v| v.chars().any(char::is_control))
@@ -161,7 +138,6 @@ pub(crate) fn plan(a: &UnraidHostSettingsSetArgs) -> Result<Plan> {
     Ok(Plan { identity, time })
 }
 
-/// [`IDENTITY_DOC`] variables: requested fields over the current `vars`.
 pub(crate) fn identity_vars(change: &IdentityChange, current: &Value) -> Result<Value> {
     let cur = |k: &str| current["vars"][k].as_str().map(str::to_string);
     let name = change
@@ -177,9 +153,6 @@ pub(crate) fn identity_vars(change: &IdentityChange, current: &Value) -> Result<
     }))
 }
 
-/// `updateSystemTime` input with omitted fields filled from the current
-/// `systemTime`. The schema does not say whether an omitted field is kept or
-/// reset, so every field is always sent.
 pub(crate) fn time_input(requested: &Value, current: &Value) -> Result<Value> {
     let cur = &current["systemTime"];
     let mut out = Map::new();
@@ -194,7 +167,6 @@ pub(crate) fn time_input(requested: &Value, current: &Value) -> Result<Value> {
     Ok(Value::Object(out))
 }
 
-/// Identity changes need the array stopped.
 pub(crate) fn identity_allowed(state: &ArrayState) -> Result<()> {
     if matches!(state, ArrayState::STOPPED) {
         Ok(())
@@ -206,16 +178,15 @@ pub(crate) fn identity_allowed(state: &ArrayState) -> Result<()> {
     }
 }
 
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase")]
 pub struct HostSettingsSetOutput {
     #[orca(
         description = "Dry run: the identity variables that would be sent. Executed: the result."
     )]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[orca(skip_if = "Option::is_none")]
     pub identity: Option<Value>,
     #[orca(description = "Dry run: the time input that would be sent. Executed: the result.")]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[orca(skip_if = "Option::is_none")]
     pub time: Option<Value>,
     #[orca(description = "Why execute would be refused (e.g. the array is not stopped).")]
     pub blockers: Vec<String>,
@@ -223,7 +194,6 @@ pub struct HostSettingsSetOutput {
     pub executed: bool,
 }
 
-/// The time result, or an error that says whether identity was already applied.
 pub(crate) fn partial_apply(
     identity: &Option<Value>,
     time: std::result::Result<Value, crate::UnraidError>,
@@ -236,13 +206,12 @@ pub(crate) fn partial_apply(
     })
 }
 
-#[orca_tool(
+#[orca::tool(
     id = "01a2924d-bf14-7f35-b3cb-73ea19b1a6cd",
     domain = "unraid",
     verb = "host.settings.set",
     role = "admin",
-    execute_gated = false,
-    description = "Change server identity and/or time settings. Dry-run unless `execute: true`; admin is required for both."
+    description = "Change server identity and/or time settings. Admin is required, dry run included."
 )]
 pub(crate) async fn unraid_host_settings_set(
     args: UnraidHostSettingsSetArgs,
@@ -250,7 +219,7 @@ pub(crate) async fn unraid_host_settings_set(
 ) -> Result<HostSettingsSetOutput> {
     require_admin("unraid.host.settings.set", ctx)?;
     let p = plan(&args)?;
-    let client = surface_client(args.endpoint, None, None, None).await?;
+    let client = crate::instance::client(args.endpoint).await?;
     let mut blockers = Vec::new();
     let identity_vars = match &p.identity {
         Some(change) => {
@@ -269,7 +238,7 @@ pub(crate) async fn unraid_host_settings_set(
         }
         None => None,
     };
-    if !args.execute {
+    if ctx.dry_run() {
         return Ok(HostSettingsSetOutput {
             identity: identity_vars,
             time,
@@ -309,7 +278,6 @@ mod tests {
             use_ntp: None,
             ntp_servers: None,
             endpoint: None,
-            execute: false,
         }
     }
 

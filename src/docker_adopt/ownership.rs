@@ -1,16 +1,3 @@
-//! The orca ownership labels `adopt` and `set_icon` write, and the
-//! conversion of a container's anonymous volumes into labeled ones.
-//!
-//! An adopted container is its own stack: `orca.stack` and `orca.service`
-//! are the template (container) name, `orca.owner` is `unraid`.
-//!
-//! Labels on an existing volume cannot change, so an anonymous volume is
-//! converted: a new volume `<name>_<path-slug>` is created with the labels,
-//! the stopped container's data is copied into it and verified, and the
-//! template mounts it with `--mount …,volume-label=…`, so docker recreates
-//! it labeled if it is ever removed. The volume is named because a source-less
-//! `--mount` would give every dockerMan rebuild a fresh, empty volume.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::inspect::{self, ContainerInspect, VolumeInspect};
@@ -18,9 +5,7 @@ use super::template::{self, LabeledVolume};
 use super::validate_name;
 use crate::labels::{Labels, MANAGED, MOUNT, OWNER, OWNER_UNRAID, SERVICE, STACK};
 
-/// Labels every container orca deploys must carry.
 pub const CONTAINER_KEYS: &[&str] = &[MANAGED, OWNER, STACK, SERVICE];
-/// Labels every volume orca creates must carry.
 pub const VOLUME_KEYS: &[&str] = &[MANAGED, OWNER, STACK, SERVICE, MOUNT];
 
 pub fn container_labels(name: &str) -> BTreeMap<String, String> {
@@ -33,8 +18,6 @@ pub fn volume_labels(name: &str, target: &str) -> BTreeMap<String, String> {
         .to_map()
 }
 
-/// `/var/lib/app data` → `var_lib_app_data`, as the docker plugin names
-/// converted volumes.
 pub fn slug(path: &str) -> String {
     let s: String = path
         .chars()
@@ -54,7 +37,6 @@ pub fn slug(path: &str) -> String {
     if s.is_empty() { "root".to_string() } else { s }
 }
 
-/// One anonymous volume converted to a labeled named volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conversion {
     pub old: String,
@@ -62,10 +44,7 @@ pub struct Conversion {
     pub target: String,
     pub read_only: bool,
     pub labels: BTreeMap<String, String>,
-    /// `new` already exists with exactly these labels and no container
-    /// uses it (a re-run after a failed one), so it is not created again.
     pub reuse: bool,
-    /// `old` is empty, so the mount sets `volume-nocopy`.
     pub nocopy: bool,
 }
 
@@ -82,14 +61,10 @@ impl Conversion {
     }
 }
 
-/// The name `old`, mounted at `target` in `name`, converts to.
 pub fn converted_name(name: &str, target: &str) -> String {
     format!("{name}_{}", slug(target))
 }
 
-/// Conversions for `c`'s anonymous volumes except `skip`, and why any of
-/// them cannot be converted. `existing` holds the planned names that
-/// already exist as volumes; `empty` the anonymous volumes found empty.
 pub fn plan_conversions(
     c: &ContainerInspect,
     volumes: &BTreeMap<String, VolumeInspect>,
@@ -164,7 +139,6 @@ pub fn plan_conversions(
     (out, blockers)
 }
 
-/// What writing `want` over `have` changes, for `intendedChanges`.
 pub fn label_changes(
     what: &str,
     have: &BTreeMap<String, String>,
@@ -179,7 +153,6 @@ pub fn label_changes(
         .collect()
 }
 
-/// `required` keys `labels` lacks.
 pub fn missing(labels: &BTreeMap<String, String>, required: &[&str]) -> Vec<String> {
     required
         .iter()

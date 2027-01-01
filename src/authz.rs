@@ -1,16 +1,8 @@
-//! Caller authorization for verbs that run their own dry run.
-//!
-//! A verb that needs admin to execute also needs admin to dry-run: the plan
-//! itself discloses host state and probes privileged paths. Such verbs set
-//! `execute_gated = false`, so the central gate does not check for them, and
-//! call [`plugin_toolkit::authz::require_admin`] before any planning.
-
 #[cfg(test)]
 use plugin_toolkit::contract::CallerIdentity;
 #[cfg(test)]
 use plugin_toolkit::prelude::*;
 
-/// A `ToolCtx` carrying a caller with `role`, or none, for verb tests.
 #[cfg(test)]
 pub(crate) fn test_ctx(role: Option<&str>) -> ToolCtx {
     use plugin_toolkit::contract::config::Config;
@@ -25,7 +17,6 @@ pub(crate) fn test_ctx(role: Option<&str>) -> ToolCtx {
     ctx
 }
 
-/// A relayed call whose only identity is the host's own ambient admin.
 #[cfg(test)]
 pub(crate) fn relayed_host_admin_ctx() -> ToolCtx {
     let mut ctx = test_ctx(Some("admin"));
@@ -40,8 +31,6 @@ mod tests {
     use super::*;
     use plugin_toolkit::serde_json::{self, json};
 
-    /// Every admin verb refuses a call with no caller, a non-admin caller, and
-    /// a relayed call whose only identity is the host's own, before any read.
     #[tokio::test]
     async fn every_admin_verb_refuses_a_non_admin_and_a_relayed_call() {
         macro_rules! refused {
@@ -70,12 +59,12 @@ mod tests {
         refused!(
             crate::mover::unraid_mover_run,
             "unraid.mover.run",
-            json!({"dryRun": true})
+            json!({})
         );
         refused!(
             crate::share_placement::unraid_share_update,
             "unraid.share.update",
-            json!({"share": "media", "dryRun": true})
+            json!({"share": "media"})
         );
         refused!(
             crate::vm_autostart::unraid_vm_autostart,
@@ -99,19 +88,14 @@ mod tests {
             json!({"share": "media", "security": "private"})
         );
         refused!(
-            crate::docker_container_delete::unraid_docker_container_delete,
-            "unraid.docker.container.delete",
-            json!({"name": "plex", "dryRun": true})
-        );
-        refused!(
             crate::docker_adopt::unraid_docker_set_icon,
             "unraid.docker.set_icon",
-            json!({"name": "plex", "repo": "plex", "execute": true})
+            json!({"name": "plex", "repo": "plex"})
         );
         refused!(
             crate::docker_adopt::unraid_docker_adopt,
             "unraid.docker.adopt",
-            json!({"name": "plex", "execute": true})
+            json!({"name": "plex"})
         );
     }
 }

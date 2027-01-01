@@ -1,24 +1,3 @@
-//! `unraid.docker.{status,set_icon,adopt}` — make containers on this Unraid
-//! host dockerMan-managed (not "3rd Party" in the Docker tab).
-//!
-//! The plugin runs on the Unraid host, so these verbs drive the local docker
-//! CLI and dockerMan's own PHP renderer. Effects that need root (templates on
-//! `/boot`, the autostart file, `rebuild_container`, volume copies) go through
-//! [`privileged`]; docker-only steps run unprivileged.
-//!
-//! `adopt` and `set_icon` refuse unless the command dockerMan renders from
-//! the template reproduces the live container (the fidelity gate): every
-//! difference is either an intended consequence of moving under dockerMan
-//! (reported in `intendedChanges`) or blocks execute. Secret-looking env
-//! values are masked in everything returned. Both write orca's ownership
-//! labels and convert anonymous volumes to labeled ones ([`ownership`]).
-//!
-//! The mutating verbs set `execute_gated = false` and own their `execute`
-//! opt-in so the dry run can return the template, fidelity diff and step list
-//! rather than the central gate's generic plan. Opting out of the gate also
-//! opts out of its role check, so [`authorize_execute`] requires an admin
-//! caller identity before anything is applied.
-
 pub mod host;
 pub mod inspect;
 pub mod orphans;
@@ -48,10 +27,8 @@ use redact::Redactor;
 use spec::{Delta, DiffMode, MountKind, MountSpec, RunSpec};
 use template::Template;
 
-/// Value of [`MANAGED_LABEL`] on a dockerMan-rendered container.
 const MANAGED_BY_DOCKERMAN: &str = "dockerman";
 
-/// Container, volume and repo names: `^[A-Za-z0-9][A-Za-z0-9_.-]*$`.
 pub fn validate_name(what: &str, name: &str) -> Result<()> {
     let mut b = name.bytes();
     let ok = b.next().is_some_and(|c| c.is_ascii_alphanumeric())
@@ -74,16 +51,12 @@ fn icon_base(arg: Option<String>) -> Result<String> {
     Ok(base)
 }
 
-/// Fail closed: applying changes needs an identified admin caller.
 pub fn authorize_execute(tool: &str, caller: Option<&CallerIdentity>) -> Result<()> {
     plugin_toolkit::authz::require_caller_admin(&format!("{tool}: execute"), caller)
 }
 
-// ── steps ────────────────────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
-    /// Prove the root path works before changing anything.
     Probe,
     Stop,
     CopyVolume {
@@ -119,20 +92,15 @@ pub enum Step {
     RemoveOwnAnonymousVolumes {
         candidates: Vec<String>,
     },
-    /// Refuse to rebuild over copies if the container started since.
     EnsureStopped,
-    /// Create an empty volume carrying `labels`; refuses one that exists.
     CreateVolume {
         volume: String,
         labels: BTreeMap<String, String>,
     },
-    /// Copy anonymous volume `from` into the labeled volume `to`.
     CopyIntoVolume {
         from: String,
         to: String,
     },
-    /// Move a staged copy to where the template mounts it. Runs right
-    /// before `Rebuild`; an exposed copy is never rolled back.
     ExposeCopy {
         suffix: String,
     },
@@ -276,7 +244,6 @@ fn label_list(labels: &BTreeMap<String, String>) -> String {
         .join(", ")
 }
 
-/// Whether volume `name` exists, by exact name.
 async fn volume_exists(ops: &dyn HostOps, name: &str) -> Result<bool> {
     let out = ops
         .docker(&["volume", "ls", "-q", "--filter", &format!("name={name}")])
@@ -297,8 +264,6 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Why `volume` may not be removed: no verified copy of it was recorded this
-/// run, or its content (re-read as root) no longer matches that copy.
 async fn changed_since_copy(
     ops: &dyn HostOps,
     cx: &ApplyCtx,
@@ -325,13 +290,12 @@ async fn changed_since_copy(
     })
 }
 
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase")]
 pub struct StepOutcome {
     pub action: String,
     pub target: String,
     pub ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(default, skip_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
@@ -342,8 +306,6 @@ async fn run_step(ops: &dyn HostOps, step: &Step, cx: &ApplyCtx) -> Result<Strin
         Step::Probe => ops.privileged(&PrivilegedOp::Ping).await,
         Step::Stop => {
             ops.docker(&["stop", name]).await?;
-            // Left unrecorded, EnsureStopped refuses to rebuild; failing here
-            // instead would skip restarting the container on rollback.
             if let Ok(c) = ops.inspect_container(name).await {
                 lock(&cx.state).stopped = Some(run_times(&c));
             }
@@ -464,7 +426,6 @@ async fn run_step(ops: &dyn HostOps, step: &Step, cx: &ApplyCtx) -> Result<Strin
             let mut changed = Vec::new();
             let walked: Result<()> = async {
                 for v in &free {
-                    // dockerMan's rebuild may already have removed them.
                     if !volume_exists(ops, v).await? {
                         gone.push(v.clone());
                     } else if let Some(why) = changed_since_copy(ops, cx, v, true).await? {
@@ -499,8 +460,6 @@ async fn run_step(ops: &dyn HostOps, step: &Step, cx: &ApplyCtx) -> Result<Strin
             if c.state.running {
                 bail!("{name} started after its volumes were copied; not rebuilding over the copy");
             }
-            // Not running now does not mean it never ran: a start and stop
-            // since the copy moves StartedAt/FinishedAt.
             let at_stop = lock(&cx.state).stopped.clone();
             let now = run_times(&c);
             match at_stop {
@@ -540,9 +499,6 @@ async fn run_step(ops: &dyn HostOps, step: &Step, cx: &ApplyCtx) -> Result<Strin
             args.push(volume.clone());
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             ops.docker(&args).await?;
-            // `docker volume create` succeeds on an existing name, so the
-            // volume is only this run's if it has exactly these labels and
-            // nothing in it.
             let v = inspect_volume(ops, volume).await?;
             if &v.labels() != labels {
                 bail!(
@@ -597,34 +553,24 @@ async fn run_step(ops: &dyn HostOps, step: &Step, cx: &ApplyCtx) -> Result<Strin
     }
 }
 
-/// What the apply path needs to roll back or explain a failure.
 pub struct ApplyCtx {
     pub tool: &'static str,
     pub name: String,
-    /// This run's id: names the template backup and saved inspect.
     pub run_id: String,
-    /// This run's copy-stage nonce; never shown.
     pub nonce: String,
     pub was_running: bool,
     pub autostart_before: bool,
     pub had_template: bool,
-    /// The live container before anything changed, for recovery commands.
     pub original: RunSpec,
-    /// Anonymous volumes this run converts, named in recovery commands.
     pub conversions: Vec<Conversion>,
     pub redactor: Redactor,
     pub state: std::sync::Mutex<ApplyState>,
 }
 
-/// What the apply path learns as it goes.
 #[derive(Debug, Default)]
 pub struct ApplyState {
-    /// Source volume -> its manifest digest when it was copied.
     pub manifests: BTreeMap<String, String>,
-    /// `(volume, CreatedAt)` of each volume this run created.
     pub created: Vec<(String, String)>,
-    /// The container's `(StartedAt, FinishedAt)` once stopped: as planned
-    /// when it was already stopped, else as `Stop` left it.
     pub stopped: Option<(String, String)>,
 }
 
@@ -671,9 +617,6 @@ impl ApplyCtx {
     }
 }
 
-/// Run `steps` in order. A failure before `Rebuild` rolls back what this run
-/// did (template, autostart, copies, the stop); a failure after it names a
-/// concrete recovery. A partial apply never reads as success.
 pub async fn apply(ops: &dyn HostOps, cx: &ApplyCtx, steps: &[Step]) -> Result<Vec<StepOutcome>> {
     let name = cx.name.as_str();
     let mut done: Vec<StepOutcome> = Vec::new();
@@ -685,10 +628,6 @@ pub async fn apply(ops: &dyn HostOps, cx: &ApplyCtx, steps: &[Step]) -> Result<V
     let mut exposed: Vec<String> = Vec::new();
     for step in steps {
         let change = step.change(name, &cx.run_id);
-        // Marked before running: a failed rebuild leaves the container in an
-        // unknown state, so it is reported with recovery, not rolled back.
-        // A failed copy discards its own stage and WriteTemplate replaces the
-        // file by rename, so both are marked only once they succeeded.
         match step {
             Step::SetAutostart { .. } if !rebuilt => autostart_changed = true,
             Step::Rebuild => rebuilt = true,
@@ -807,44 +746,26 @@ pub async fn apply(ops: &dyn HostOps, cx: &ApplyCtx, steps: &[Step]) -> Result<V
     Ok(done)
 }
 
-// ── adopt planning (pure) ────────────────────────────────────────────────────
-
-/// Host state an adopt or set_icon is planned against.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub container: ContainerInspect,
     pub container_raw: Value,
-    /// The image the container runs (by id).
     pub image: ImageInspect,
     pub image_raw: Value,
-    /// What the container's `Config.Image` tag resolves to now.
     pub tag_image_id: Option<String>,
-    /// Every container on the host, including `container`.
     pub all: Vec<ContainerInspect>,
-    /// `docker volume inspect` of the container's volumes.
     pub volumes: BTreeMap<String, VolumeInspect>,
-    /// Volumes that already exist under a name an anonymous volume would
-    /// convert to.
     pub conversion_targets: BTreeMap<String, VolumeInspect>,
-    /// The container's anonymous volumes the root path found empty.
     pub empty_volumes: BTreeSet<String>,
-    /// Anonymous volumes whose emptiness was not probed (a non-admin
-    /// caller), so their `volume-nocopy` is decided at execute.
     pub empty_unknown: BTreeSet<String>,
     pub existing_template: Option<String>,
-    /// `(file, <Name>)` of every template in templates-user.
     pub templates: Vec<(String, Option<String>)>,
     pub autostart: Vec<String>,
-    /// This run's id (`YYYYMMDD-HHMMSS-<hex>`): backup names, retire date.
     pub run_id: String,
-    /// This run's copy-stage nonce; never shown.
     pub nonce: String,
-    /// Log options the docker daemon applies by default.
     pub daemon_log_opts: BTreeMap<String, String>,
     pub stacks_roots: Vec<PathBuf>,
-    /// Stacks roots root may not move directories out of, and why.
     pub stacks_root_problems: BTreeMap<PathBuf, String>,
-    /// Content of the compose file in the container's compose working dir.
     pub compose_file: Option<String>,
 }
 
@@ -867,19 +788,14 @@ pub struct Migration {
 pub struct AdoptPlan {
     pub template: Template,
     pub template_xml: String,
-    /// The live container as a spec, before intended changes.
     pub live: RunSpec,
-    /// The spec the recreated container must have.
     pub target: RunSpec,
     pub baked_env: BTreeSet<String>,
-    /// Live facets the template cannot carry; any entry blocks execute.
     pub unsupported: Vec<String>,
-    /// Deliberate differences between live and target.
     pub intended: Vec<String>,
     pub blockers: Vec<String>,
     pub migrations: Vec<Migration>,
     pub conversions: Vec<Conversion>,
-    /// Ownership labels the recreated container carries.
     pub labels: BTreeMap<String, String>,
     pub compose: Option<ComposeLeftovers>,
     pub autostart: bool,
@@ -887,8 +803,6 @@ pub struct AdoptPlan {
     pub steps: Vec<Step>,
 }
 
-/// B1: the container must run the image its tag resolves to now, or a
-/// rebuild would silently switch images.
 pub fn image_blocker(s: &Snapshot) -> Option<String> {
     let tag = &s.container.config.image;
     match &s.tag_image_id {
@@ -905,7 +819,6 @@ pub fn image_blocker(s: &Snapshot) -> Option<String> {
     }
 }
 
-/// L2: no other template may claim this container's name or file.
 pub fn template_collisions(name: &str, templates: &[(String, Option<String>)]) -> Vec<String> {
     let file = format!("my-{name}.xml");
     let mut out = Vec::new();
@@ -931,9 +844,6 @@ fn autostart_steps(
     autostart: bool,
     rebuild: impl FnOnce(&mut Vec<Step>),
 ) {
-    // rebuild_container leaves the container running exactly when it is
-    // listed, so membership is set to the wanted state across the rebuild
-    // and to the wanted autostart after it.
     if in_autostart != want_running {
         steps.push(Step::SetAutostart { on: want_running });
     }
@@ -1168,7 +1078,6 @@ pub fn plan_adopt(s: &Snapshot, o: &AdoptOpts) -> AdoptPlan {
     }
 }
 
-/// Point `spec`'s mount of `cv.old` at `cv.new`.
 fn convert_mount(spec: &mut RunSpec, cv: &Conversion) {
     let old = spec
         .mounts
@@ -1191,8 +1100,6 @@ fn labeled_volumes(conversions: &[Conversion]) -> BTreeMap<String, template::Lab
         .collect()
 }
 
-/// Create each converted volume (unless re-used) and copy into it; the
-/// container must already be stopped.
 fn conversion_steps(steps: &mut Vec<Step>, conversions: &[Conversion]) {
     for cv in conversions {
         if !cv.reuse {
@@ -1208,9 +1115,6 @@ fn conversion_steps(steps: &mut Vec<Step>, conversions: &[Conversion]) {
     }
 }
 
-/// The rendered command as a spec comparable to a live one: image-baked env
-/// dropped, and the daemon's default log options filled in, as the new
-/// container will get them.
 pub fn rendered_spec(
     rendered: &str,
     baked: &BTreeSet<String>,
@@ -1225,8 +1129,6 @@ pub fn rendered_spec(
     Ok(got)
 }
 
-/// Compare `target` with what dockerMan rendered. Returns the rendered spec
-/// (when it parsed) and every delta, unsupported facets first.
 pub fn fidelity(
     target: &RunSpec,
     unsupported: &[String],
@@ -1257,8 +1159,6 @@ pub fn fidelity(
     }
 }
 
-/// The rendered command for display: secret env, label and log-opt values
-/// masked.
 pub fn mask_command(cmd: &str, r: &Redactor) -> String {
     let Ok(words) = spec::shell_split(cmd.trim()) else {
         return r.text(cmd);
@@ -1322,9 +1222,6 @@ fn redactor_for(c: &ContainerInspect, extra: &[&RunSpec]) -> Redactor {
     r
 }
 
-/// Blocker when the root path cannot be used: none configured, or a
-/// side-effect-free Ping through it fails. Only an admin caller's call
-/// pings, so nobody else reaches root; theirs is checked at execute.
 async fn root_path_blocker(runner: Option<&dyn PrivilegedRunner>, admin: bool) -> Option<String> {
     let runner = match runner {
         None => return Some(privileged::missing_runner_blocker()),
@@ -1342,23 +1239,10 @@ async fn root_path_blocker(runner: Option<&dyn PrivilegedRunner>, admin: bool) -
     }
 }
 
-/// Note for a caller whose dry run did not ping the root path.
 pub const ROOT_UNCHECKED_NOTE: &str =
     "root path not checked: it is reached for an admin caller only, and is checked at execute";
 
-// ── tools ────────────────────────────────────────────────────────────────────
-
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
-pub struct UnraidDockerStatusArgs {
-    #[orca(description = "Base URL orca icons live under, for `orcaIcon` detection.")]
-    #[arg(long)]
-    #[serde(default, alias = "icon_base")]
-    pub icon_base: Option<String>,
-}
-
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase")]
 pub struct DockerContainerStatus {
     pub name: String,
     pub state: String,
@@ -1366,10 +1250,10 @@ pub struct DockerContainerStatus {
     #[orca(
         description = "Value of `net.unraid.docker.managed` (`dockerman` when Unraid-managed)."
     )]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(default, skip_if = "Option::is_none")]
     pub managed: Option<String>,
     #[orca(description = "Template `<Icon>`, falling back to the container's icon label.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(default, skip_if = "Option::is_none")]
     pub icon: Option<String>,
     #[orca(description = "The icon is an orca icon served from `iconBase`.")]
     pub orca_icon: bool,
@@ -1378,42 +1262,34 @@ pub struct DockerContainerStatus {
     #[orca(description = "Docker volumes mounted by the container (stored outside appdata).")]
     pub volumes_outside_appdata: Vec<String>,
     #[orca(description = "Ownership labels the container lacks.")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub missing_labels: Vec<String>,
     #[orca(description = "Label coverage of each docker volume the container mounts.")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub volumes: Vec<VolumeLabelStatus>,
 }
 
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase")]
 pub struct VolumeLabelStatus {
     pub name: String,
     #[orca(description = "Container path it is mounted at.")]
     pub target: String,
     pub anonymous: bool,
     #[orca(description = "Ownership labels the volume lacks.")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub missing_labels: Vec<String>,
 }
 
-#[orca_struct(default)]
-#[orca(description = "How many resources on the host carry every ownership label.")]
-#[serde(rename_all = "camelCase")]
+#[orca::object(
+    default,
+    rename_all = "camelCase",
+    description = "How many resources on the host carry every ownership label."
+)]
 pub struct LabelCoverage {
     pub containers: usize,
     pub containers_labeled: usize,
     pub volumes: usize,
     pub volumes_labeled: usize,
-}
-
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
-pub struct DockerStatusOutput {
-    pub containers: Vec<DockerContainerStatus>,
-    pub dangling_volumes: usize,
-    pub dangling_images: usize,
-    pub label_coverage: LabelCoverage,
 }
 
 pub fn label_coverage(
@@ -1483,38 +1359,7 @@ pub fn container_status(
     }
 }
 
-#[orca_tool(
-    id = "01a2924d-bf1b-704e-b2c8-84ef05722357",
-    domain = "unraid",
-    verb = "docker.status",
-    description = "Per-container Unraid adoption state on this host: template, managed label, icon, autostart, docker volumes and orca ownership-label coverage, plus host-wide dangling and label-coverage counts."
-)]
-async fn unraid_docker_status(
-    args: UnraidDockerStatusArgs,
-    _ctx: &ToolCtx,
-) -> Result<DockerStatusOutput> {
-    let base = icon_base(args.icon_base)?;
-    let autostart = host::read_autostart();
-    let volumes = host::inspect_volumes().await?;
-    let mut containers: Vec<DockerContainerStatus> = host::inspect_all()
-        .await?
-        .iter()
-        .map(|c| {
-            let xml = std::fs::read_to_string(template::template_path(c.short_name())).ok();
-            container_status(c, xml.as_deref(), &autostart, &base, &volumes)
-        })
-        .collect();
-    containers.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(DockerStatusOutput {
-        label_coverage: label_coverage(&containers, &volumes),
-        containers,
-        dangling_volumes: host::dangling_volumes().await?.len(),
-        dangling_images: host::dangling_images().await?.len(),
-    })
-}
-
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase")]
 pub struct DockerChange {
     pub dry_run: bool,
     pub tool: String,
@@ -1530,36 +1375,34 @@ pub struct DockerChange {
     #[orca(description = "The template to be written; secret values masked.")]
     pub template_xml: String,
     #[orca(description = "The `docker create` command dockerMan renders; secret values masked.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(default, skip_if = "Option::is_none")]
     pub rendered_command: Option<String>,
     #[orca(description = "Live vs rendered differences that block. Must be empty.")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub fidelity_diff: Vec<String>,
     #[orca(description = "Differences that are the point of the change.")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub intended_changes: Vec<String>,
     #[orca(description = "Reasons the change cannot be applied. Must be empty.")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub blockers: Vec<String>,
     #[orca(description = "Every orca ownership label written, per container and volume.")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub labels: Vec<LabelWrite>,
     #[orca(
         description = "The root path used, template settings not applied, and whether there is nothing to apply."
     )]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     #[orca(description = "The ordered steps, when `dryRun`.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(default, skip_if = "Option::is_none")]
     pub plan: Option<ExecutionPlan>,
     #[orca(description = "Per-step results, when applied.")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub steps: Vec<StepOutcome>,
 }
 
-#[orca_struct]
-#[derive(PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase", partial_eq)]
 pub struct LabelWrite {
     #[orca(description = "`container` or `volume`.")]
     pub kind: String,
@@ -1567,7 +1410,6 @@ pub struct LabelWrite {
     pub labels: BTreeMap<String, String>,
 }
 
-/// The labels the recreated container `name` and each converted volume get.
 pub fn label_writes(
     name: &str,
     labels: &BTreeMap<String, String>,
@@ -1588,7 +1430,6 @@ pub fn label_writes(
         .collect()
 }
 
-/// The conversions whose `volume-nocopy` waits for execute, as a note.
 pub fn nocopy_note(s: &Snapshot, conversions: &[Conversion]) -> Option<String> {
     let unknown: Vec<&str> = conversions
         .iter()
@@ -1604,7 +1445,6 @@ pub fn nocopy_note(s: &Snapshot, conversions: &[Conversion]) -> Option<String> {
     })
 }
 
-/// What the labels and conversions add to a summary: `, write …, convert …`.
 fn ownership_summary(labels: &BTreeMap<String, String>, conversions: &[Conversion]) -> String {
     let mut out = String::new();
     if !labels.is_empty() {
@@ -1623,7 +1463,6 @@ fn ownership_summary(labels: &BTreeMap<String, String>, conversions: &[Conversio
     out
 }
 
-/// set_icon's summary, naming only what it applies and what it cannot.
 pub fn set_icon_summary(
     name: &str,
     url: &str,
@@ -1661,10 +1500,6 @@ fn execution_plan<A: Serialize>(
     ))
 }
 
-/// Inspect `name` (S13: refusing an id-prefix match) and its images.
-/// `probe_empty` runs the root emptiness probe of its anonymous volumes;
-/// only an admin caller may reach root, so a dry run by anyone else leaves
-/// them in `empty_unknown`.
 async fn snapshot(name: &str, probe_empty: bool) -> Result<Snapshot> {
     let (container, container_raw) = host::inspect_container_raw(name).await?;
     if container.short_name() != name {
@@ -1742,9 +1577,6 @@ async fn snapshot(name: &str, probe_empty: bool) -> Result<Snapshot> {
     })
 }
 
-/// Why root may not retire stacks from each root: the root, or a
-/// pre-existing `<root>-retired`, is not a root-owned, non-group/world-
-/// writable directory.
 fn stacks_root_problems(roots: &[PathBuf]) -> BTreeMap<PathBuf, String> {
     use std::os::unix::fs::MetadataExt;
     roots
@@ -1778,8 +1610,7 @@ fn split_deltas(deltas: Vec<Delta>, r: &Redactor) -> (Vec<String>, Vec<String>) 
     )
 }
 
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(args, rename_all = "camelCase")]
 pub struct UnraidDockerSetIconArgs {
     #[orca(description = "Container whose template gets the icon.")]
     #[arg(long)]
@@ -1789,16 +1620,10 @@ pub struct UnraidDockerSetIconArgs {
     pub repo: String,
     #[orca(description = "https base URL the repo lives under; its host must be allowlisted.")]
     #[arg(long)]
-    #[serde(default, alias = "icon_base")]
+    #[orca(default, alias = "icon_base")]
     pub icon_base: Option<String>,
-    #[orca(description = "Apply. Omitted, returns the plan and changes nothing.")]
-    #[arg(long)]
-    #[serde(default)]
-    pub execute: bool,
 }
 
-/// Steps for set_icon, given the patched template, what dockerMan renders
-/// from it (`expect`) and the anonymous volumes it converts.
 pub fn set_icon_steps(
     s: &Snapshot,
     xml: &str,
@@ -1846,7 +1671,6 @@ pub fn set_icon_steps(
     steps
 }
 
-/// Blockers specific to set_icon (B2 and B1).
 pub fn set_icon_blockers(s: &Snapshot) -> Vec<String> {
     let mut b = Vec::new();
     let managed = s.container.label(MANAGED_LABEL).unwrap_or_default();
@@ -1860,12 +1684,11 @@ pub fn set_icon_blockers(s: &Snapshot) -> Vec<String> {
     b
 }
 
-#[orca_tool(
+#[orca::tool(
     id = "01a2924d-bf1b-73a9-938f-93b61dfb433b",
     domain = "unraid",
     verb = "docker.set_icon",
     role = "admin",
-    execute_gated = false,
     reaches = ["privileged.apply"],
     description = "Point a dockerMan-managed container's template at an argyle-labs repo icon, give it orca's ownership labels and convert its anonymous volumes to labeled ones, rebuild it (keeping its running/stopped state and autostart) and refresh both icon caches. Refuses unless the patched template reproduces the live container; changes nothing when it already has all of that."
 )]
@@ -1879,7 +1702,7 @@ pub(crate) async fn unraid_docker_set_icon(
     let base = icon_base(args.icon_base.clone())?;
     let admin = authorize_execute(TOOL, ctx.relay_caller().as_ref());
     let is_admin = admin.is_ok();
-    if args.execute {
+    if !ctx.dry_run() {
         admin?;
     }
     let name = args.name.as_str();
@@ -1952,7 +1775,7 @@ pub(crate) async fn unraid_docker_set_icon(
 
     let summary = set_icon_summary(name, &url, unchanged, &labels, &conversions, &not_applied);
     let mut out = DockerChange {
-        dry_run: !args.execute,
+        dry_run: ctx.dry_run(),
         tool: TOOL.to_string(),
         name: name.to_string(),
         ready,
@@ -1979,7 +1802,7 @@ pub(crate) async fn unraid_docker_set_icon(
         plan: None,
         steps: Vec::new(),
     };
-    if !args.execute {
+    if ctx.dry_run() {
         out.plan = Some(execution_plan(
             TOOL, &args, name, &s.run_id, summary, &steps,
         )?);
@@ -2008,22 +1831,16 @@ pub(crate) async fn unraid_docker_set_icon(
     Ok(out)
 }
 
-/// What set_icon writes besides the icon.
 pub struct SetIconPatch {
     pub xml: String,
-    /// The live spec with the labels and converted mounts applied.
     pub target: RunSpec,
     pub conversions: Vec<Conversion>,
     pub labels: BTreeMap<String, String>,
     pub intended: Vec<String>,
     pub blockers: Vec<String>,
-    /// What the template cannot take, and why; the icon is still set.
     pub not_applied: Vec<String>,
 }
 
-/// Add orca's ownership labels to the template's ExtraParams and turn each
-/// anonymous volume's Path entry into a labeled `--mount`. A template whose
-/// ExtraParams cannot be rewritten keeps the icon-only patch.
 pub fn set_icon_patch(s: &Snapshot, live: &RunSpec, xml: &str) -> SetIconPatch {
     let name = s.container.short_name();
     let labels = ownership::container_labels(name);
@@ -2082,44 +1899,38 @@ pub fn set_icon_patch(s: &Snapshot, live: &RunSpec, xml: &str) -> SetIconPatch {
     }
 }
 
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(args, rename_all = "camelCase")]
 pub struct UnraidDockerAdoptArgs {
     #[orca(description = "Container to adopt (exact name).")]
     #[arg(long)]
     pub name: String,
     #[orca(description = "argyle-labs repo whose `assets/icon-256.png` becomes the icon.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub repo: Option<String>,
     #[orca(
         description = "Copy each local docker volume into `/mnt/user/appdata/<name>/` and mount that instead; the old volumes are removed once the copy is verified and the recreated container runs."
     )]
     #[arg(long)]
-    #[serde(default, alias = "migrate_volumes")]
+    #[orca(default, alias = "migrate_volumes")]
     pub migrate_volumes: bool,
     #[orca(
         description = "Start with the array (Unraid autostart). Default: on if the container is running or already listed."
     )]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub autostart: Option<bool>,
     #[orca(description = "https base URL the repo lives under; its host must be allowlisted.")]
     #[arg(long)]
-    #[serde(default, alias = "icon_base")]
+    #[orca(default, alias = "icon_base")]
     pub icon_base: Option<String>,
-    #[orca(description = "Apply. Omitted, returns the plan and changes nothing.")]
-    #[arg(long)]
-    #[serde(default)]
-    pub execute: bool,
 }
 
-#[orca_tool(
+#[orca::tool(
     id = "01a2924d-bf1b-70e4-a075-0a1a1922c81a",
     domain = "unraid",
     verb = "docker.adopt",
     role = "admin",
-    execute_gated = false,
     reaches = ["privileged.apply"],
     description = "Recreate a docker-run or compose container as an Unraid dockerMan container: write `my-<name>.xml`, prove dockerMan's rendered command reproduces the live container, rebuild through `rebuild_container`, then remove only what the container itself left behind. Refuses on any unexplained difference."
 )]
@@ -2135,7 +1946,7 @@ pub(crate) async fn unraid_docker_adopt(
     let base = icon_base(args.icon_base.clone())?;
     let admin = authorize_execute(TOOL, ctx.relay_caller().as_ref());
     let is_admin = admin.is_ok();
-    if args.execute {
+    if !ctx.dry_run() {
         admin?;
     }
     let name = args.name.as_str();
@@ -2221,7 +2032,7 @@ pub(crate) async fn unraid_docker_adopt(
     };
 
     let mut out = DockerChange {
-        dry_run: !args.execute,
+        dry_run: ctx.dry_run(),
         tool: TOOL.to_string(),
         name: name.to_string(),
         ready,
@@ -2237,7 +2048,7 @@ pub(crate) async fn unraid_docker_adopt(
         plan: None,
         steps: Vec::new(),
     };
-    if !args.execute {
+    if ctx.dry_run() {
         out.plan = Some(execution_plan(
             TOOL,
             &args,

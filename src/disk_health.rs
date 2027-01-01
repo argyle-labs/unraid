@@ -1,16 +1,8 @@
-//! Per-device array and pool health from the Unraid `array` query: device
-//! status, unrecoverable error counters, and filesystem usage against each
-//! device's own warning/critical thresholds.
-//!
-//! Complements [`crate::zfs_health`], which sees only pool state: the API
-//! carries the per-device error counts and usage that kstat does not.
-
 use plugin_toolkit::contract::diagnostics::{Finding, Severity};
 
 use crate::checks::finding;
 use crate::generated::v7_3_1::array_status::{ArrayDiskStatus, ArrayStatusArray};
 
-/// Used-space warning percentage for a device with no threshold of its own.
 const DEFAULT_WARN_USED_PCT: u64 = 90;
 
 struct Device<'a> {
@@ -73,12 +65,10 @@ fn num(s: Option<&str>) -> Option<u64> {
     s.and_then(|v| v.trim().parse().ok())
 }
 
-/// A threshold of null or 0 means "not set" in Unraid.
 fn threshold(t: Option<i64>) -> Option<u64> {
     t.and_then(|v| u64::try_from(v).ok()).filter(|v| *v > 0)
 }
 
-/// Severity and the crossed threshold for a device's used percentage.
 fn usage_severity(used_pct: u64, d: &Device) -> Option<(Severity, u64)> {
     if let Some(crit) = threshold(d.critical)
         && used_pct >= crit
@@ -89,7 +79,6 @@ fn usage_severity(used_pct: u64, d: &Device) -> Option<(Severity, u64)> {
     (used_pct >= warn).then_some((Severity::Warn, warn))
 }
 
-/// `disk-health::<endpoint>` when the `array` query itself failed.
 pub(crate) fn query_failed(endpoint: &str, err: &str) -> Finding {
     finding(
         &format!("disk-health::{endpoint}"),
@@ -225,7 +214,11 @@ mod tests {
                 disk("disk7", "DISK_SOMETHING_NEW", "0", "", "")
             ])),
         );
-        let sev: Vec<_> = f.iter().map(|f| (f.id.as_str(), f.severity)).collect();
+        let sev: Vec<_> = f
+            .iter()
+            .map(|f| (crate::checks::id(f), f.severity))
+            .collect();
+        let sev: Vec<(&str, Severity)> = sev.iter().map(|(i, s)| (i.as_str(), *s)).collect();
         assert_eq!(
             sev,
             vec![
@@ -249,9 +242,9 @@ mod tests {
         );
         let f = findings("willow", &f);
         assert_eq!(f.len(), 2);
-        assert_eq!(f[0].id, "disk-status::willow::#0");
+        assert_eq!(crate::checks::id(&f[0]), "disk-status::willow::#0");
         assert_eq!(f[0].severity, Severity::Crit);
-        assert_eq!(f[1].id, "disk-errors::willow::#0");
+        assert_eq!(crate::checks::id(&f[1]), "disk-errors::willow::#0");
     }
 
     #[test]
@@ -268,7 +261,7 @@ mod tests {
         assert_eq!(f.len(), 3);
         assert!(f.iter().all(|f| f.severity == Severity::Warn));
         assert!(f[0].detail.contains("3 unrecoverable"));
-        assert_eq!(f[1].id, "disk-errors::maple::pbs");
+        assert_eq!(crate::checks::id(&f[1]), "disk-errors::maple::pbs");
         assert!(f[2].detail.contains("'pbs'") && f[2].detail.contains("95% used"));
     }
 
@@ -319,7 +312,7 @@ mod tests {
     #[test]
     fn failed_query_is_a_warn_with_the_error() {
         let f = query_failed("willow", "connection refused");
-        assert_eq!(f.id, "disk-health::willow");
+        assert_eq!(crate::checks::id(&f), "disk-health::willow");
         assert_eq!(f.severity, Severity::Warn);
         assert!(f.detail.contains("connection refused"));
     }

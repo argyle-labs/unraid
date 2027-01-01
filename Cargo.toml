@@ -1,6 +1,6 @@
 [package]
 name = "unraid"
-version = "0.0.0"
+version = "0.1.10"
 license = "LicenseRef-PolyForm-Strict-1.0.0"
 edition = "2024"
 description = "Adapts an Unraid host's GraphQL API into orca — typed queries, topology, schema-drift detection"
@@ -12,55 +12,17 @@ category = "infra"
 [lib]
 name = "unraid"
 path = "src/lib.rs"
-# This is a subprocess plugin: orca spawns the `[[bin]]` and talks to it over its
-# Unix socket. `rlib` retains the in-crate `#[cfg(test)]` harness + lets the
-# `[[bin]]`, the codegen build, and the workspace use it as a normal Rust lib.
 crate-type = ["rlib"]
 
-# The orca plugin entrypoint orca spawns and drives over the socket. `main.rs`
-# is the toolkit's `serve_tool_plugin!` hybrid arm (tool surface + topology
-# backend).
 [[bin]]
 name = "unraid"
 path = "src/main.rs"
 
-# Unraid GraphQL plugin. The typed client is codegenned from committed
-# introspection schemas (`schemas/<version>.introspection.json`) against the
-# `.graphql` query files in `queries/` — `build.rs` runs codegen through
-# `plugin_toolkit_build::graphql::generate`, which rewrites every emitted
-# `serde::` / `graphql_client::` path to `::plugin_toolkit::*` and anchors the
-# generated serde derives, so the generated module names no external crate.
-# Add a new version by dropping its introspection JSON into `schemas/`.
-
 [dependencies]
-# The main dependency. Every external crate the plugin needs (serde, serde_json,
-# schemars, clap, graphql_client, sha2, thiserror, anyhow, tracing, tokio, …) is
-# reached through `plugin_toolkit::*` / its prelude, injected by
-# `#[plugin_struct]` / `#[orca_tool]`, or rewritten into the generated GraphQL
-# module by the build-time codegen. The plugin source names no external crate.
-# This is a subprocess `[[bin]]` plugin that talks to the orca daemon over its
-# Unix socket via `serve_tool_plugin!` from plugin-toolkit — no FFI/cdylib.
-#
-# `default-features = false`: the toolkit's default is `full`, which is the
-# DAEMON profile (in-process host-side proxies, db, notify, containers, openapi,
-# jemalloc-stats). A subprocess plugin needs none of that, and taking it linked
-# bollard, git2, toml and roxmltree into this binary. Only the four features
-# below are used: `db` because `plugin_toolkit::runtime` is gated on it, `http`
-# because this plugin makes real outbound calls, `graphql` for the Unraid API.
-plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "graphql", "http", "delegated-http"] }
-# Root-side file operations for `unraid.docker.*` hold directory descriptors
-# (openat/openat2, mkdirat, unlinkat, renameat) so a path swapped mid-operation
-# under the world-writable /mnt/user/appdata is never followed; the toolkit
-# exposes no fd-relative fs API. sha2 hashes copied files from those
-# descriptors. Both are already in the toolkit's dependency graph.
+plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "feat/core-complete", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "graphql", "http", "delegated-http"] }
 rustix = { version = "1.1.6", features = ["fs", "process", "std"] }
 sha2 = "0.11"
-# Pipes the privileged request to sudo; the toolkit `Command` cannot close
-# stdin. `rt` moves blocking emhttp socket writes off the executor. Already in
-# the toolkit's dependency graph with all of these features.
 tokio = { version = "1", features = ["process", "io-util", "macros", "rt", "sync", "time"] }
-# Tokenizes libvirt domain XML so `unraid.vm.xml` redaction sees attributes
-# exactly as a parser does; the toolkit exposes no XML reader.
 quick-xml = "0.42.0"
 
 [dev-dependencies]
@@ -70,20 +32,7 @@ tempfile = "3"
 rustls   = "0.23"
 
 [build-dependencies]
-plugin-toolkit-build = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit-build" }
+plugin-toolkit-build = { git = "https://github.com/argyle-labs/orca", branch = "feat/core-complete", package = "orca-plugin-toolkit-build" }
 
-# Prototype GraphQL→orca-surface generator (build/surface.rs). Walks the emitted
-# query modules, pairs each operation via its `OPERATION_NAME`/`QUERY` consts,
-# anchors JsonSchema/Deserialize on the operation types, and emits one
-# `#[orca_tool]` per operation. The GraphQL analogue of proxmox's OpenAPI surface
-# pass; lifts into plugin-toolkit-build once proven.
-syn          = { version = "2", features = ["full", "extra-traits", "parsing", "printing"] }
-quote        = "1"
-prettyplease = "0.2"
-anyhow       = "1"
-
-# Match orca's workspace lint floor: discarding a Result/Option via
-# `let _ = ...` was a load-bearing past incident, so keep it a hard error here
-# too — the plugin must stay portable back into the orca workspace.
 [lints.clippy]
 let_underscore_must_use = "deny"

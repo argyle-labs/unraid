@@ -1,11 +1,3 @@
-//! Typed subset of `docker inspect` / `docker image inspect` / `docker volume
-//! inspect` JSON, and the projection of a live container into a [`RunSpec`].
-//!
-//! The typed structs carry only what the template models. [`unmodelled`] walks
-//! the raw JSON and reports every other key whose value differs from docker's
-//! default (or, for image-derived config, from the image), so a facet this
-//! module does not know about blocks the adopt instead of being dropped.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use plugin_toolkit::prelude::*;
@@ -14,219 +6,198 @@ use plugin_toolkit::serde_json::{Value, json};
 use super::spec::{self, MountKind, MountSpec, RunSpec};
 use crate::labels;
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct ContainerInspect {
-    #[serde(default)]
+    #[orca(default)]
     pub id: String,
-    #[serde(default)]
+    #[orca(default)]
     pub name: String,
     #[orca(description = "Image id (`sha256:…`) the container runs.")]
-    #[serde(default)]
+    #[orca(default)]
     pub image: String,
-    #[serde(default)]
+    #[orca(default)]
     pub config: ContainerConfig,
-    #[serde(default)]
+    #[orca(default)]
     pub host_config: HostConfig,
-    #[serde(default)]
+    #[orca(default)]
     pub mounts: Vec<MountPoint>,
-    #[serde(default)]
+    #[orca(default)]
     pub state: ContainerState,
-    #[serde(default)]
+    #[orca(default)]
     pub network_settings: NetworkSettings,
 }
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct ContainerConfig {
-    #[serde(default)]
+    #[orca(default)]
     pub hostname: String,
-    #[serde(default)]
+    #[orca(default)]
     pub user: String,
-    #[serde(default)]
+    #[orca(default)]
     pub working_dir: String,
-    #[serde(default)]
+    #[orca(default)]
     pub env: Option<Vec<String>>,
-    #[serde(default)]
+    #[orca(default)]
     pub cmd: Option<Vec<String>>,
-    #[serde(default)]
+    #[orca(default)]
     pub entrypoint: Option<Vec<String>>,
     #[orca(description = "The image reference as given at create time (`repo:tag`).")]
-    #[serde(default)]
+    #[orca(default)]
     pub image: String,
-    #[serde(default)]
+    #[orca(default)]
     pub labels: Option<BTreeMap<String, String>>,
-    #[serde(default)]
+    #[orca(default)]
     pub tty: bool,
-    #[serde(default)]
+    #[orca(default)]
     pub open_stdin: bool,
 }
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct HostConfig {
-    #[serde(default)]
+    #[orca(default)]
     pub network_mode: String,
-    #[serde(default)]
+    #[orca(default)]
     pub privileged: bool,
-    #[serde(default)]
+    #[orca(default)]
     pub port_bindings: Option<BTreeMap<String, Option<Vec<PortBinding>>>>,
-    #[serde(default)]
+    #[orca(default)]
     pub restart_policy: RestartPolicy,
-    #[serde(default)]
+    #[orca(default)]
     pub log_config: LogConfig,
-    #[serde(default)]
+    #[orca(default)]
     pub tmpfs: Option<BTreeMap<String, String>>,
-    #[serde(default)]
+    #[orca(default)]
     pub device_requests: Option<Vec<DeviceRequest>>,
-    #[serde(default)]
+    #[orca(default)]
     pub pids_limit: Option<i64>,
 }
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct PortBinding {
-    #[serde(default)]
+    #[orca(default)]
     pub host_ip: String,
-    #[serde(default)]
+    #[orca(default)]
     pub host_port: String,
 }
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct RestartPolicy {
-    #[serde(default)]
+    #[orca(default)]
     pub name: String,
-    #[serde(default)]
+    #[orca(default)]
     pub maximum_retry_count: i64,
 }
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct LogConfig {
-    #[serde(default, rename = "Type")]
+    #[orca(default, rename = "Type")]
     pub kind: String,
-    #[serde(default)]
+    #[orca(default)]
     pub config: Option<BTreeMap<String, String>>,
 }
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct DeviceRequest {
-    #[serde(default)]
+    #[orca(default)]
     pub driver: String,
-    #[serde(default)]
+    #[orca(default)]
     pub count: i64,
-    #[serde(default, rename = "DeviceIDs")]
+    #[orca(default, rename = "DeviceIDs")]
     pub device_ids: Option<Vec<String>>,
-    #[serde(default)]
+    #[orca(default)]
     pub capabilities: Option<Vec<Vec<String>>>,
 }
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct MountPoint {
-    #[serde(default, rename = "Type")]
+    #[orca(default, rename = "Type")]
     pub kind: String,
-    #[serde(default)]
+    #[orca(default)]
     pub name: Option<String>,
-    #[serde(default)]
+    #[orca(default)]
     pub source: String,
-    #[serde(default)]
+    #[orca(default)]
     pub destination: String,
-    #[serde(default, rename = "RW")]
+    #[orca(default, rename = "RW")]
     pub rw: bool,
-    #[serde(default)]
+    #[orca(default)]
     pub propagation: String,
 }
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct ContainerState {
-    #[serde(default)]
+    #[orca(default)]
     pub status: String,
-    #[serde(default)]
+    #[orca(default)]
     pub running: bool,
-    #[serde(default)]
+    #[orca(default)]
     pub started_at: String,
-    #[serde(default)]
+    #[orca(default)]
     pub finished_at: String,
 }
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct NetworkSettings {
-    #[serde(default)]
+    #[orca(default)]
     pub networks: Option<BTreeMap<String, NetworkEndpoint>>,
 }
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct NetworkEndpoint {
-    #[serde(default)]
+    #[orca(default)]
     pub aliases: Option<Vec<String>>,
 }
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct ImageInspect {
-    #[serde(default)]
+    #[orca(default)]
     pub id: String,
-    #[serde(default)]
+    #[orca(default)]
     pub repo_tags: Option<Vec<String>>,
-    #[serde(default)]
+    #[orca(default)]
     pub config: ImageConfig,
 }
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct ImageConfig {
-    #[serde(default)]
+    #[orca(default)]
     pub env: Option<Vec<String>>,
-    #[serde(default)]
+    #[orca(default)]
     pub cmd: Option<Vec<String>>,
-    #[serde(default)]
+    #[orca(default)]
     pub entrypoint: Option<Vec<String>>,
-    #[serde(default)]
+    #[orca(default)]
     pub user: String,
-    #[serde(default)]
+    #[orca(default)]
     pub working_dir: String,
-    #[serde(default)]
+    #[orca(default)]
     pub labels: Option<BTreeMap<String, String>>,
 }
 
-#[orca_struct(default)]
-#[serde(rename_all = "PascalCase")]
+#[orca::object(default, rename_all = "PascalCase")]
 pub struct VolumeInspect {
-    #[serde(default)]
+    #[orca(default)]
     pub name: String,
-    #[serde(default)]
+    #[orca(default)]
     pub driver: String,
-    #[serde(default)]
+    #[orca(default)]
     pub mountpoint: String,
-    #[serde(default)]
+    #[orca(default)]
     pub labels: Option<BTreeMap<String, String>>,
-    #[serde(default)]
+    #[orca(default)]
     pub options: Option<BTreeMap<String, String>>,
-    #[serde(default)]
+    #[orca(default)]
     pub created_at: String,
 }
 
-/// Compose project label docker compose stamps on every container it creates.
 pub const COMPOSE_PROJECT: &str = "com.docker.compose.project";
-/// Compose working-directory label (the stack directory).
 pub const COMPOSE_WORKING_DIR: &str = "com.docker.compose.project.working_dir";
-/// Label Unraid's dockerman stamps on containers it renders.
 pub const MANAGED_LABEL: &str = "net.unraid.docker.managed";
-/// Label carrying the icon URL Unraid's Docker tab shows.
 pub const ICON_LABEL: &str = "net.unraid.docker.icon";
-/// Label docker puts on volumes it created for an anonymous mount.
 pub const ANONYMOUS_VOLUME_LABEL: &str = "com.docker.volume.anonymous";
-/// Where the `local` volume driver keeps a volume's data.
 pub const VOLUMES_ROOT: &str = "/var/lib/docker/volumes";
 
 impl ContainerInspect {
-    /// Container name without docker's leading `/`.
     pub fn short_name(&self) -> &str {
         self.name.trim_start_matches('/')
     }
@@ -243,7 +214,6 @@ impl ContainerInspect {
         self.label(COMPOSE_PROJECT).filter(|p| !p.is_empty())
     }
 
-    /// Network mode with docker's `default` alias resolved to `bridge`.
     pub fn network(&self) -> String {
         match self.host_config.network_mode.as_str() {
             "" | "default" => "bridge".to_string(),
@@ -251,7 +221,6 @@ impl ContainerInspect {
         }
     }
 
-    /// Volume-type mounts (named and anonymous).
     pub fn volumes(&self) -> impl Iterator<Item = &MountPoint> {
         self.mounts.iter().filter(|m| m.kind == "volume")
     }
@@ -264,7 +233,6 @@ impl VolumeInspect {
             .is_some_and(|l| l.contains_key(ANONYMOUS_VOLUME_LABEL))
     }
 
-    /// The only data path a `local` volume may have.
     pub fn expected_mountpoint(name: &str) -> String {
         format!("{VOLUMES_ROOT}/{name}/_data")
     }
@@ -274,8 +242,6 @@ impl VolumeInspect {
     }
 }
 
-/// Why `volume`, mounted from `source`, is not a plain local volume whose
-/// data root can be copied.
 pub fn local_volume_problems(volume: &str, v: Option<&VolumeInspect>, source: &str) -> Vec<String> {
     let Some(v) = v else {
         return vec![format!("volume {volume}: not inspected")];
@@ -297,7 +263,6 @@ pub fn local_volume_problems(volume: &str, v: Option<&VolumeInspect>, source: &s
     out
 }
 
-/// Containers other than `name` that mount `volume`.
 pub fn mounted_by_others<'a>(
     volume: &str,
     name: &str,
@@ -310,8 +275,6 @@ pub fn mounted_by_others<'a>(
         .collect()
 }
 
-/// `VolumeOptions` that only carry orca ownership labels and `NoCopy`,
-/// which the template expresses as `volume-label=` and `volume-nocopy`.
 fn ownership_volume_options(v: &Value) -> bool {
     v.as_object().is_none_or(|o| {
         o.iter().all(|(k, v)| match k.as_str() {
@@ -324,14 +287,10 @@ fn ownership_volume_options(v: &Value) -> bool {
     })
 }
 
-/// Image env entries (`K=V`), the set a container inherits without asking.
 pub fn baked_env(img: &ImageInspect) -> BTreeSet<String> {
     img.config.env.iter().flatten().cloned().collect()
 }
 
-/// The live container as a [`RunSpec`], plus facets the typed model reads but
-/// the template cannot express. Image-baked env/labels and Unraid-injected
-/// items are excluded so the spec carries only what the operator set.
 pub fn live_spec(c: &ContainerInspect, img: &ImageInspect) -> (RunSpec, Vec<String>) {
     let mut unsupported = Vec::new();
     let hc = &c.host_config;
@@ -492,7 +451,6 @@ pub fn live_spec(c: &ContainerInspect, img: &ImageInspect) -> (RunSpec, Vec<Stri
     (spec.normalized(), unsupported)
 }
 
-/// HostConfig keys the typed model translates.
 const MODELLED_HOST: &[&str] = &[
     "Binds",
     "LogConfig",
@@ -505,9 +463,7 @@ const MODELLED_HOST: &[&str] = &[
     "PidsLimit",
     "Mounts",
 ];
-/// Daemon-populated HostConfig keys that do not express operator intent.
 const IGNORED_HOST: &[&str] = &["MaskedPaths", "ReadonlyPaths", "ContainerIDFile"];
-/// Config keys the typed model translates or that only mirror other state.
 const MODELLED_CONFIG: &[&str] = &[
     "Hostname",
     "Env",
@@ -524,7 +480,6 @@ const MODELLED_CONFIG: &[&str] = &[
     "AttachStderr",
     "StdinOnce",
     "ArgsEscaped",
-    // Mirrors image VOLUMEs plus `-v /path` mounts, which appear in Mounts.
     "Volumes",
     "ExposedPorts",
 ];
@@ -540,7 +495,6 @@ fn is_zero(v: &Value) -> bool {
     }
 }
 
-/// HostConfig defaults that are not zero values.
 fn host_default(key: &str, v: &Value) -> bool {
     match key {
         "ConsoleSize" => v == &json!([0, 0]),
@@ -556,9 +510,6 @@ const BIND_OPTS: &[&str] = &[
     "rw", "ro", "z", "Z", "rprivate", "private", "rslave", "slave", "rshared", "shared",
 ];
 
-/// Every operator-set facet in the raw inspect JSON that the template model
-/// does not carry. `compose_moving` suppresses compose's own network aliases,
-/// which the move to `bridge` drops deliberately.
 pub fn unmodelled(container: &Value, image: &Value, compose_moving: bool) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(hc) = container.get("HostConfig").and_then(Value::as_object) {

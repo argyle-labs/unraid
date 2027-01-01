@@ -1,7 +1,0 @@
-query Config {
-  config {
-    id
-    valid
-    error
-  }
-}

@@ -1,19 +1,11 @@
-//! The comparable shape of a container — [`RunSpec`] — built either from a live
-//! `docker inspect` or by parsing the `docker create` command Unraid renders
-//! from a template, plus the diff between two of them.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::redact;
 use crate::labels;
 
-/// Env Unraid's renderer injects into every container (`TZ` is modelled
-/// separately as [`RunSpec::tz`]).
 const UNRAID_ENV: &[&str] = &["HOST_OS", "HOST_HOSTNAME", "HOST_CONTAINERNAME"];
-/// Label prefix Unraid's renderer stamps (`managed`, `webui`, `icon`, …).
 const UNRAID_LABEL_PREFIX: &str = "net.unraid.docker.";
 pub const DEFAULT_LOG_DRIVER: &str = "json-file";
-/// `--pids-limit` dockerMan adds to every container it renders.
 pub const UNRAID_PIDS_LIMIT: i64 = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,11 +17,9 @@ pub enum MountKind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MountSpec {
     pub kind: MountKind,
-    /// Host path for a bind, volume name for a volume.
     pub source: String,
     pub target: String,
     pub read_only: bool,
-    /// Bind propagation when not docker's default (`rprivate`).
     pub propagation: Option<String>,
 }
 
@@ -60,13 +50,9 @@ pub struct RunSpec {
     pub network: String,
     pub privileged: bool,
     pub hostname: Option<String>,
-    /// `hostname` is the container's own short id — docker's default.
     pub hostname_is_default: bool,
-    /// `[host_ip:]host_port:container_port/proto`.
     pub ports: BTreeSet<String>,
-    /// Operator-set env, excluding `TZ`.
     pub env: BTreeMap<String, String>,
-    /// Effective `TZ` ("" when unset).
     pub tz: String,
     pub mounts: BTreeSet<MountSpec>,
     pub tmpfs: BTreeMap<String, String>,
@@ -74,17 +60,13 @@ pub struct RunSpec {
     pub log_opts: BTreeMap<String, String>,
     pub gpus: Option<String>,
     pub restart: Option<String>,
-    /// `None` = unlimited.
     pub pids_limit: Option<i64>,
     pub labels: BTreeMap<String, String>,
     pub cmd: Vec<String>,
-    /// Flags in a rendered command this module does not model.
     pub other: Vec<String>,
 }
 
 impl RunSpec {
-    /// Drop what Unraid injects and canonicalize spellings, so a live spec and
-    /// a rendered one compare equal when they describe the same container.
     pub fn normalized(mut self) -> Self {
         self.image = normalize_image(&self.image);
         for k in UNRAID_ENV {
@@ -101,14 +83,12 @@ impl RunSpec {
         self
     }
 
-    /// Drop env entries the image provides with the same value.
     pub fn without_baked_env(mut self, baked: &BTreeSet<String>) -> Self {
         self.env.retain(|k, v| !baked.contains(&format!("{k}={v}")));
         self
     }
 }
 
-/// `nginx` → `nginx:latest`; `docker.io/library/x:1` → `x:1`.
 pub fn normalize_image(image: &str) -> String {
     let mut s = image.trim();
     for p in ["docker.io/", "index.docker.io/"] {
@@ -125,8 +105,6 @@ pub fn normalize_image(image: &str) -> String {
     }
 }
 
-/// Canonical port key. A bare or wildcard host IP is dropped; IPv6 host IPs
-/// are bracketed.
 pub fn port_key(host_ip: &str, host_port: &str, container_port: &str) -> String {
     let cport = if container_port.contains('/') {
         container_port.to_string()
@@ -140,7 +118,6 @@ pub fn port_key(host_ip: &str, host_port: &str, container_port: &str) -> String 
     }
 }
 
-/// `None` for docker's default bind propagation.
 pub fn non_default_propagation(p: &str) -> Option<String> {
     match p {
         "" | "rprivate" => None,
@@ -148,16 +125,10 @@ pub fn non_default_propagation(p: &str) -> Option<String> {
     }
 }
 
-/// Characters that, unquoted, would make the shell do more than split words.
 const UNQUOTED_META: &[char] = &[
     '$', '`', ';', '|', '&', '<', '>', '(', ')', '\n', '#', '*', '?', '[', '~',
 ];
 
-/// Split a POSIX shell command line into words. Single quotes are literal;
-/// double quotes honour `\"`/`\\`; adjacent quoted runs join. Anything the
-/// shell would expand or act on (unquoted metacharacters, `$` or a backtick
-/// inside double quotes) is an error, so the fidelity gate fails closed
-/// rather than comparing against a command the shell would rewrite.
 pub fn shell_split(line: &str) -> Result<Vec<String>, String> {
     let mut words = Vec::new();
     let mut cur = String::new();
@@ -227,7 +198,6 @@ pub fn shell_split(line: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
-/// Quote one word for a POSIX shell; safe words are left bare.
 pub fn shell_quote(word: &str) -> String {
     let safe = !word.is_empty()
         && word
@@ -240,7 +210,6 @@ pub fn shell_quote(word: &str) -> String {
     }
 }
 
-/// `docker create` flags that take no value.
 const BOOL_FLAGS: &[&str] = &[
     "-d",
     "--detach",
@@ -253,9 +222,6 @@ const BOOL_FLAGS: &[&str] = &[
     "--read-only",
 ];
 
-/// Parse the `docker create|run …` command Unraid renders into a [`RunSpec`].
-/// Words before the `create`/`run` subcommand (the docker wrapper path) are
-/// skipped; the first non-flag word is the image and the rest is its command.
 pub fn parse_command(cmd: &str) -> Result<RunSpec, String> {
     let words = shell_split(cmd.trim())?;
     let start = words
@@ -342,7 +308,6 @@ pub fn parse_command(cmd: &str) -> Result<RunSpec, String> {
     Ok(spec.normalized())
 }
 
-/// `[ip:]host:container[/proto]` → [`port_key`]. An IPv6 host IP is bracketed.
 fn parse_publish(v: &str) -> Result<String, String> {
     if let Some(rest) = v.strip_prefix('[') {
         let (ip, rest) = rest
@@ -361,7 +326,6 @@ fn parse_publish(v: &str) -> Result<String, String> {
     }
 }
 
-/// `src:dst[:opts]` where `opts` is a comma list of `ro`/`rw`/propagation.
 fn parse_volume(v: &str) -> Result<MountSpec, String> {
     let parts: Vec<&str> = v.split(':').collect();
     let (src, dst, opts) = match parts.as_slice() {
@@ -398,10 +362,6 @@ fn parse_volume(v: &str) -> Result<MountSpec, String> {
     })
 }
 
-/// `--mount type=…,src=…,dst=…[,readonly][,bind-propagation=…]`, plus
-/// `volume-label=` for orca's ownership keys and `volume-nocopy`, which only
-/// apply when docker creates or first fills the volume and so are not part
-/// of the mount.
 fn parse_mount(v: &str) -> Result<MountSpec, String> {
     let mut kind = None;
     let mut source = String::new();
@@ -445,8 +405,6 @@ fn parse_mount(v: &str) -> Result<MountSpec, String> {
     })
 }
 
-/// One difference between two specs. `intended` differences are reported but
-/// do not block: they are what moving under dockerMan means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delta {
     pub msg: String,
@@ -511,9 +469,6 @@ fn diff_value<T: PartialEq + std::fmt::Debug>(what: &str, want: &T, got: &T, out
     }
 }
 
-/// Which verb a diff serves. Only `set_icon` re-renders a template someone
-/// else wrote, where a missing restart policy is the template's existing
-/// state; `adopt` writes the template itself and must keep the policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffMode {
     Adopt,
@@ -524,8 +479,6 @@ fn plain(_: &str, v: &str) -> String {
     v.to_string()
 }
 
-/// Every difference between the spec a container has or should have (`want`)
-/// and the one Unraid would create (`got`). Secret values are masked.
 pub fn diff(want: &RunSpec, got: &RunSpec, mode: DiffMode) -> Vec<Delta> {
     let mut out = Vec::new();
     diff_value("name", &want.name, &got.name, &mut out);
@@ -598,8 +551,6 @@ pub fn diff(want: &RunSpec, got: &RunSpec, mode: DiffMode) -> Vec<Delta> {
     out
 }
 
-/// A `docker run` reproducing `spec`, for recovery instructions. Secret env
-/// values are masked; the full original is in the saved inspect JSON.
 pub fn docker_run_command(spec: &RunSpec) -> String {
     let mut w: Vec<String> = vec![
         "docker".into(),

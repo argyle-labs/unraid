@@ -1,7 +1,0 @@
-query RemoteAccess {
-  remoteAccess {
-    accessType
-    forwardType
-    port
-  }
-}

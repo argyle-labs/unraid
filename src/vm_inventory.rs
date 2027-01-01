@@ -1,14 +1,3 @@
-//! Read-only inventory of libvirt VM definitions and their autostart flags.
-//!
-//! libvirt keeps one `<name>.xml` per defined domain in `/etc/libvirt/qemu` and
-//! marks autostart with a same-named entry under `autostart/`. On Unraid that
-//! directory lives inside `libvirt.img` on the array, not under `/boot/config`,
-//! so the `unraid-config` backup kind does not capture VM definitions.
-//!
-//! The directory is only read when the libvirt image is mounted there: without
-//! the mount it is an empty placeholder on the root fs, and the readdir must
-//! not reach toward an array that may be stopped.
-
 use std::fs;
 use std::path::Path;
 
@@ -23,8 +12,6 @@ pub(crate) struct VmDef {
     pub autostart: bool,
 }
 
-/// `*.xml` stems in `dir`. A missing directory is empty; any other read
-/// failure is an error, so an unreadable tree never reads as "no VMs".
 fn xml_stems(dir: &Path) -> Result<Vec<String>, String> {
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -157,7 +144,6 @@ mod tests {
     #[test]
     fn unreadable_dir_is_an_error_not_empty() {
         let r = fake(MOUNTED);
-        // A file where the directory should be: read_dir fails, not NotFound.
         r.write("notadir", "x");
         assert!(inventory(&format!("{}/notadir", r.str())).is_err());
         assert_eq!(inventory("/nonexistent/qemu").unwrap(), []);

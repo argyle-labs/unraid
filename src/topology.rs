@@ -1,33 +1,13 @@
-//! Unraid → TopologyClaim collector (GraphQL docker path).
-//!
-//! Walks every registered + enabled Unraid endpoint and emits one
-//! `container` claim per docker container the host runs. The local docker
-//! socket on Unraid is `root:docker`-only, so the GraphQL API is the
-//! supported read path (per [[project-adapter-backends-api-first]]); this
-//! collector is the Unraid analogue of `docker::topology`.
-//!
-//! Claims carry no MACs today — the `DockerContainer` GraphQL type exposes
-//! networking only through an unmapped `JSON` scalar. That's fine: the
-//! collector runs colocated with the host whose daemon reports it, so each
-//! container nests directly under its reporting peer without MAC matching.
-//!
-//! Errors are scoped per endpoint: a broken endpoint is logged and skipped
-//! so it can't blank out claims from the others. Returns empty silently
-//! when no endpoints are registered.
-
 use crate::Client;
-use crate::endpoint::{EndpointRow, endpoint_db};
 use crate::generated::v7_3_1::docker_containers::{
     ContainerState, DockerContainersDockerContainers,
 };
+use crate::instance::{self, Instance};
 use plugin_toolkit::contract::TopologyClaim;
 use plugin_toolkit::contract::topology::TopologyCollector;
 use plugin_toolkit::prelude::*;
 use std::collections::BTreeMap;
 
-/// Typed topology facet: registered on the `Plugin` builder, which drives it
-/// over the wire via `contract::topology::dispatch_op` — no hand-written op
-/// routing. Wraps the free [`collect_claims`] fn.
 pub struct UnraidTopology;
 
 #[plugin_toolkit::async_trait::async_trait]
@@ -41,18 +21,12 @@ impl TopologyCollector for UnraidTopology {
     }
 }
 
-/// Label keys the Unraid facet rides on until `TopologyClaim` grows first-class
-/// `icon_url`/`web_ui_url` fields (tracked separately). Consumers read these to
-/// render the Unraid container icon + WebUI link + update badge.
 const ICON_LABEL: &str = "orca.icon_url";
 const WEBUI_LABEL: &str = "orca.web_ui_url";
 const UPDATE_LABEL: &str = "orca.update_available";
 
-/// Collect docker container claims from every registered Unraid endpoint.
 pub async fn collect_claims() -> Result<Vec<TopologyClaim>> {
-    // `endpoint_db::list()` routes through the host DB channel and manages its
-    // own connection, so nothing non-`Send` crosses the awaits below.
-    let endpoints = endpoint_db::list()?;
+    let endpoints = instance::all()?;
 
     let mut out = Vec::new();
     for ep in endpoints.into_iter().filter(|e| e.enabled) {
@@ -68,8 +42,8 @@ pub async fn collect_claims() -> Result<Vec<TopologyClaim>> {
     Ok(out)
 }
 
-async fn collect_for_endpoint(ep: &EndpointRow) -> Result<Vec<TopologyClaim>> {
-    let cfg = crate::endpoint::resolve_config(ep).await?;
+async fn collect_for_endpoint(ep: &Instance) -> Result<Vec<TopologyClaim>> {
+    let cfg = crate::instance::resolve_config(ep).await?;
     let data = Client::new(cfg).docker_containers().await?;
     Ok(data
         .docker
@@ -79,18 +53,6 @@ async fn collect_for_endpoint(ep: &EndpointRow) -> Result<Vec<TopologyClaim>> {
         .collect())
 }
 
-/// Map one Unraid GraphQL `DockerContainer` into a `container` claim, carrying
-/// the Unraid facet: normalized run-state, image, and the container's Unraid
-/// icon / WebUI link / update flag (on `labels` until first-class fields exist).
-///
-/// Addresses are deliberately NOT emitted: the GraphQL type's only IP source is
-/// the docker-internal bridge address, which is not LAN-reachable (same rule as
-/// the docker plugin). A container's reachable address is the HOST ip + its
-/// published port — surfaced as endpoints once the toolkit maps the `Port`
-/// scalar so this query can select `ports { ip privatePort publicPort type }`
-/// (tracked follow-up). MACs are likewise absent (the type exposes them only via
-/// an unmapped JSON scalar); the collector runs colocated with the reporting
-/// peer, so each container nests directly under its host without MAC matching.
 fn claim_from_container(c: DockerContainersDockerContainers, instance: &str) -> TopologyClaim {
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
     if let Some(icon) = c.icon_url.filter(|s| !s.is_empty()) {
@@ -116,10 +78,6 @@ fn claim_from_container(c: DockerContainersDockerContainers, instance: &str) -> 
     }
 }
 
-/// Map Unraid's `ContainerState` onto orca's normalized run-state vocabulary
-/// (shared with the docker plugin): `RUNNING` → `running`, `PAUSED` → `paused`,
-/// `EXITED` → `stopped`. An unrecognized value yields `None` (Unknown, never
-/// assumed down).
 fn normalize_state(state: &ContainerState) -> Option<String> {
     match state {
         ContainerState::RUNNING => Some("running".to_string()),
@@ -129,8 +87,6 @@ fn normalize_state(state: &ContainerState) -> Option<String> {
     }
 }
 
-/// First container name, stripped of docker's leading `/`. Empty when the
-/// container reports no names.
 fn first_name(names: &[String]) -> String {
     names
         .first()
@@ -228,7 +184,6 @@ mod tests {
             claim.labels.get(UPDATE_LABEL).map(String::as_str),
             Some("true")
         );
-        // Reachability is not a bridge-internal address.
         assert!(claim.routes.is_empty());
     }
 

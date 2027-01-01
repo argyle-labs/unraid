@@ -1,25 +1,7 @@
-//! Unraid NFS export authoring — the `storage` facet's export read/write side.
-//!
-//! Reads come from `/etc/exports`, which is world-readable and is the live
-//! table the kernel serves. Writes go through Unraid's own share API: the NFS
-//! Security Settings forms of unraid/webgui `SecurityNFS.page`
-//! (`changeShareAccessNFS`, then `changeShareSecurityNFS`), POSTed to emhttpd's
-//! `/update` over its world-writable local socket, with the `csrf_token` from
-//! world-readable `var.ini`, the way Unraid's `emcmd` does. emhttp persists the
-//! share cfg, regenerates `/etc/exports` and re-exports, so the unprivileged
-//! daemon writes directly; every write is verified against `/etc/exports` and
-//! emhttp's world-readable per-share NFS state, `sec_nfs.ini`.
-//!
-//! `/etc/exports` keeps options **per client**, while `ExportEntry` models one
-//! option set. Reads union them; authoring writes every client with one set.
-//!
-//! `fsid` is assigned by Unraid and cannot be set through its share API. A
-//! requested fsid must already be the live one, or the write is refused.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use plugin_toolkit::prelude::{Result, anyhow, bail};
+use plugin_toolkit::prelude::{Result, anyhow, bail, orca};
 use plugin_toolkit::storage::{
     Capability, ExportEntry, Share, ShareAccess, ShareHealth, ShareKind, StorageBackend,
     StorageError, StorageKind,
@@ -27,11 +9,8 @@ use plugin_toolkit::storage::{
 
 use crate::share_cache::{self, EMHTTPD_SOCKET, SHARES_INI, VAR_INI};
 
-/// Where Unraid persists per-share settings.
 const SHARE_CFG_DIR: &str = "/boot/config/shares";
-/// Root of the user shares an export path lives under.
 const USER_SHARE_ROOT: &str = "/mnt/user";
-/// The live NFS export table.
 const EXPORTS_FILE: &str = "/etc/exports";
 const SEC_NFS_INI: &str = "/var/local/emhttp/sec_nfs.ini";
 const EMHTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -40,21 +19,12 @@ const SHARE_SETTING_EXTRA_KEYS: &[&str] = &["cow", "exclusive"];
 const STATUS_LINE_MAX: u64 = 4096;
 const BODY_DRAIN_MAX: u64 = 64 * 1024;
 const BODY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-/// `shareExportNFS` value meaning "exported". `-` means not exported.
 const NFS_ENABLED: &str = "e";
 
-/// The `storage` facet unraid registers: authoritative for the exports this
-/// Unraid host serves. It deliberately does **not** implement mount/unmount —
-/// Unraid is a server here, not a client.
 #[derive(Debug, Clone, Default)]
 pub struct UnraidExports;
 
 impl UnraidExports {
-    /// Share name for an export path (`/mnt/user/pbs` → `pbs`).
-    ///
-    /// Only paths under [`USER_SHARE_ROOT`] are addressable: a disk share or an
-    /// arbitrary path has no `<name>.cfg` to persist into, so accepting one
-    /// would produce a live export that silently vanishes on reboot.
     fn share_name(path: &str) -> Result<String, StorageError> {
         let rest = path
             .trim_end_matches('/')
@@ -77,7 +47,6 @@ impl UnraidExports {
         Path::new(SHARE_CFG_DIR).join(format!("{name}.cfg"))
     }
 
-    /// Render (clients, options) back into Unraid's `shareHostListNFS` form.
     fn render_host_list(clients: &[String], options: &[String]) -> String {
         let opts = options.join(",");
         clients
@@ -93,29 +62,11 @@ impl UnraidExports {
             .join(" ")
     }
 
-    /// Parse one `/etc/exports` line into an [`ExportEntry`].
-    ///
-    /// Unraid writes them as:
-    /// ```text
-    /// "/mnt/user/pbs" -fsid=209,async,no_subtree_check 10.0.0.17(rw,sync,no_root_squash)
-    /// ```
-    /// — a quoted path, a leading `-`-prefixed default option group carrying
-    /// `fsid`, then one `client(opts)` group per allowed client.
-    ///
-    /// `fsid` is lifted out of the default group into the typed field and not
-    /// repeated in `options`; it is identity, not tuning, and round-tripping it
-    /// as a plain option would let a caller edit it by accident.
-    ///
-    /// Returns `None` for comments, blanks, and any path outside
-    /// [`USER_SHARE_ROOT`] — this backend addresses user shares only, so a disk
-    /// or custom export is reported by whoever owns it rather than mislabelled
-    /// as ours.
     fn entry_from_exports(line: &str) -> Option<ExportEntry> {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             return None;
         }
-        // Path is quoted, which is what lets a share name contain spaces.
         let rest = line.strip_prefix('"')?;
         let (path, rest) = rest.split_once('"')?;
         if !path.starts_with(&format!("{USER_SHARE_ROOT}/")) {
@@ -128,7 +79,6 @@ impl UnraidExports {
 
         for tok in rest.split_whitespace() {
             if let Some(defaults) = tok.strip_prefix('-') {
-                // Default option group: `-fsid=209,async,no_subtree_check`.
                 for opt in defaults.split(',').filter(|s| !s.is_empty()) {
                     match opt.strip_prefix("fsid=") {
                         Some(v) => fsid = Some(v.to_string()),
@@ -137,11 +87,6 @@ impl UnraidExports {
                 }
             } else if let Some((client, opts)) = tok.split_once('(') {
                 allowed_clients.push(client.to_string());
-                // Per-client options collapse into one shared list, because
-                // ExportEntry models a single option set. Identical groups (the
-                // normal case) collapse losslessly; genuinely differing ones are
-                // unioned, which is why authoring cannot round-trip them — see
-                // the module note on per-client options.
                 for opt in opts
                     .trim_end_matches(')')
                     .split(',')
@@ -153,7 +98,6 @@ impl UnraidExports {
                 }
             }
         }
-        // A path with no client group is not an export anyone can mount.
         if allowed_clients.is_empty() {
             return None;
         }
@@ -165,9 +109,6 @@ impl UnraidExports {
         })
     }
 
-    /// Apply `updates` to a share cfg, preserving every key this plugin does not
-    /// model and the file's existing ordering. Keys absent from the file are
-    /// appended.
     pub(crate) fn write_cfg_keys(text: &str, updates: &[(&str, String)]) -> String {
         let mut out: Vec<String> = Vec::new();
         let mut applied: Vec<&str> = Vec::new();
@@ -713,7 +654,7 @@ async fn off_executor<T: Send + 'static>(
         .map_err(|e| StorageError::Other(format!("NFS export task: {e}")))?
 }
 
-#[plugin_toolkit::orca_async]
+#[orca::seam]
 impl StorageBackend for UnraidExports {
     fn name(&self) -> &str {
         "unraid"
@@ -723,8 +664,6 @@ impl StorageBackend for UnraidExports {
         StorageKind::NetworkShare
     }
 
-    /// Unraid is the *server* here: it publishes shares, it does not mount
-    /// them, so no mount/unmount/usage capability is advertised.
     fn capabilities(&self) -> Vec<Capability> {
         vec![
             Capability::List,
@@ -737,18 +676,6 @@ impl StorageBackend for UnraidExports {
         USER_SHARE_ROOT.to_string()
     }
 
-    /// Read the exports this host serves from the **live table**, `/etc/exports`.
-    ///
-    /// Deliberately not from `/boot/config/shares`: `/boot` is vfat, mounted
-    /// `fmask=0177,dmask=0077`, so its permissions are synthesized by the mount
-    /// and every file is 0600 root. The daemon runs unprivileged, so no chmod or
-    /// chown can ever grant it access — reading the cfgs failed with EACCES on
-    /// every Unraid host. `/etc/exports` is world-readable and carries strictly
-    /// more than the cfg did: path, fsid, and **per-client** option sets.
-    ///
-    /// Reading the live table also means this reports what the kernel is
-    /// actually serving rather than what the config intends — the right answer
-    /// for a read, and the two can legitimately differ until `exportfs -ra`.
     async fn list_exports(&self) -> Result<Vec<ExportEntry>, StorageError> {
         read_live()
     }
@@ -786,9 +713,6 @@ impl StorageBackend for UnraidExports {
 mod tests {
     use super::*;
 
-    /// Real `/etc/exports` lines from a live Unraid host, with the LAN range
-    /// replaced by the documentation range. Shape is verbatim: quoted path, a
-    /// `-`-prefixed default group carrying fsid, then one group per client.
     const EXPORTS: &str = r#"# See exports(5) for a description.
 # This file contains a list of all directories exported to other computers.
 
@@ -803,7 +727,6 @@ mod tests {
             .lines()
             .filter_map(UnraidExports::entry_from_exports)
             .collect();
-        // The /mnt/disk1 line is dropped: this backend addresses user shares only.
         assert_eq!(all.len(), 2, "got {all:?}");
         assert_eq!(all[0].path, "/mnt/user/backups");
         assert_eq!(all[1].path, "/mnt/user/pbs");
@@ -815,8 +738,6 @@ mod tests {
             r#""/mnt/user/pbs" -fsid=209,async,no_subtree_check 10.0.0.17(rw,sync,no_root_squash)"#,
         )
         .expect("parses");
-        // fsid is identity, not tuning — typed field, and never left in options
-        // where a caller could edit it by accident.
         assert_eq!(e.fsid.as_deref(), Some("209"));
         assert!(
             !e.options.iter().any(|o| o.starts_with("fsid")),
@@ -859,8 +780,6 @@ mod tests {
 
     #[test]
     fn every_client_is_captured_not_just_the_first() {
-        // Two client groups on one line — an earlier cut of this parser kept only
-        // the last, which would have silently narrowed who may mount the share.
         let e = UnraidExports::entry_from_exports(
             r#""/mnt/user/backups" -fsid=106,async 10.0.0.0/24(rw,async) 100.64.0.0/10(rw,async)"#,
         )
@@ -888,9 +807,7 @@ mod tests {
             "# a comment",
             "",
             "   ",
-            // No client group: nothing can mount it, so it is not an export.
             r#""/mnt/user/pbs" -fsid=209,async"#,
-            // Outside /mnt/user: not this backend's to report.
             r#""/mnt/disk1/x" -fsid=1 10.0.0.1(rw)"#,
         ] {
             assert!(
@@ -900,7 +817,6 @@ mod tests {
         }
     }
 
-    /// The real `pbs` share cfg from a live Unraid host, verbatim.
     const PBS_CFG: &str = r#"# Generated settings:
 shareComment="Proxmox backup server"
 shareUseCache="yes"
@@ -914,9 +830,6 @@ shareSecurityNFS="private"
 shareHostListNFS="10.0.0.17(rw,sync,no_subtree_check,no_root_squash)"
 "#;
 
-    /// Keys the plugin does not model must survive a write untouched — a share
-    /// cfg carries cache-pool, allocator and floor settings that losing would
-    /// silently change how the array places data.
     #[test]
     fn writing_keys_preserves_unmodelled_settings() {
         let out =
@@ -927,7 +840,6 @@ shareHostListNFS="10.0.0.17(rw,sync,no_subtree_check,no_root_squash)"
         assert!(out.contains(r#"shareComment="Proxmox backup server""#));
     }
 
-    /// A key absent from the file is appended rather than dropped.
     #[test]
     fn writing_appends_a_missing_key() {
         let out = UnraidExports::write_cfg_keys(
@@ -1586,8 +1498,6 @@ shareHostListNFS="10.0.0.17(rw,sync,no_subtree_check,no_root_squash)"
         slow.await.unwrap();
     }
 
-    /// Only user shares are addressable — anything else has no cfg to persist
-    /// into, so accepting it would create an export that vanishes on reboot.
     #[test]
     fn rejects_paths_that_are_not_user_shares() {
         assert!(UnraidExports::share_name("/mnt/disk1/pbs").is_err());

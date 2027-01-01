@@ -1,20 +1,13 @@
-//! Throwaway fake `/proc` (or any) directory tree for unit tests.
-
 use plugin_toolkit::abi::{DbOp, DbReply, DbRow, DbValue, SecretOp, SecretReply};
 use plugin_toolkit::capsink::with_cap_sink;
-use plugin_toolkit::contract::config::Config as OrcaConfig;
-use plugin_toolkit::prelude::ToolCtx;
 use plugin_toolkit::serde_json;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// A temp directory removed on drop. Unique per process and per instance, so
-/// parallel tests never share one.
 pub struct FakeRoot(PathBuf);
 
 impl FakeRoot {
@@ -38,7 +31,6 @@ impl FakeRoot {
         self.0.to_str().unwrap()
     }
 
-    /// Write `contents` at `rel`, creating parent directories.
     pub fn write(&self, rel: &str, contents: &str) -> &Self {
         let p = self.0.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -46,7 +38,6 @@ impl FakeRoot {
         self
     }
 
-    /// Write a `/proc/mounts`-style table at `rel` in `/proc/self/mountinfo` form.
     pub fn write_mounts(&self, rel: &str, table: &str) -> &Self {
         let mountinfo: String = table
             .lines()
@@ -68,10 +59,7 @@ impl FakeRoot {
         self
     }
 
-    /// A `/proc/<pid>` with `stat` (state, starttime ticks), `comm`, and any
-    /// extra `(file, contents)` pairs such as `wchan`, `stack`, `cgroup`.
     pub fn proc(&self, pid: u32, comm: &str, state: char, start: u64, extra: &[(&str, &str)]) {
-        // Fields 4..21 are filler; field 22 is starttime.
         let filler = vec!["0"; 18].join(" ");
         self.write(
             &format!("{pid}/stat"),
@@ -90,7 +78,6 @@ impl Drop for FakeRoot {
     }
 }
 
-/// In-memory stand-in for core's `db.op` + `secret.op` capabilities.
 #[derive(Default)]
 pub(crate) struct Store {
     pub rows: Vec<DbRow>,
@@ -104,7 +91,7 @@ fn handle(store: &mut Store, cap: &str, json: &str) -> Result<String, String> {
             let op: DbOp = serde_json::from_str(json).map_err(|e| e.to_string())?;
             let mut reply = DbReply::default();
             match op {
-                DbOp::List { .. } => reply.rows = store.rows.clone(),
+                DbOp::List { .. } | DbOp::Get { .. } => reply.rows = store.rows.clone(),
                 DbOp::Insert { row, .. } => {
                     store.rows.push(row);
                     reply.affected = 1;
@@ -150,7 +137,12 @@ fn handle(store: &mut Store, cap: &str, json: &str) -> Result<String, String> {
     }
 }
 
+thread_local! {
+    static CURRENT: RefCell<Option<Rc<RefCell<Store>>>> = const { RefCell::new(None) };
+}
+
 pub(crate) fn with_store<R>(store: &Rc<RefCell<Store>>, body: impl FnOnce() -> R) -> R {
+    CURRENT.with(|c| *c.borrow_mut() = Some(store.clone()));
     let s = store.clone();
     with_cap_sink(
         Box::new(move |cap: &str, json: &str| handle(&mut s.borrow_mut(), cap, json)),
@@ -158,21 +150,45 @@ pub(crate) fn with_store<R>(store: &Rc<RefCell<Store>>, body: impl FnOnce() -> R
     )
 }
 
-/// Runs `body` against an empty in-memory endpoint registry.
 pub(crate) fn isolated<R>(body: impl FnOnce() -> R) -> R {
     with_store(&Rc::new(RefCell::new(Store::default())), body)
 }
 
-/// Registers endpoint `name` with a single `lan_v4` route to `uri`.
 pub(crate) async fn register(name: &str, uri: &str) {
-    let route = plugin_toolkit::prelude::route::parse_route(&format!("lan_v4={uri}")).unwrap();
-    let args = crate::endpoint::UnraidCreateArgs {
-        name: name.into(),
-        api_key: "k".into(),
-        insecure: false,
-        routes: vec![route],
-    };
-    crate::endpoint::unraid_create(args, &ctx()).await.unwrap();
+    std::future::ready(()).await;
+    let routes =
+        vec![plugin_toolkit::prelude::route::parse_route(&format!("lan_v4={uri}")).unwrap()];
+    let secret = format!("orca/unraid-{name}/api_key");
+    let row: DbRow = [
+        ("id", DbValue::Text(format!("id-{name}"))),
+        ("name", DbValue::Text(name.into())),
+        (
+            "config",
+            DbValue::Text(serde_json::json!({ "routes": routes }).to_string()),
+        ),
+        (
+            "secrets",
+            DbValue::Text(serde_json::json!({ "api_key": { "path": secret } }).to_string()),
+        ),
+        ("enabled", DbValue::Bool(true)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    plugin_toolkit::runtime::db_op(&DbOp::Insert {
+        namespace: String::new(),
+        table: "instances".into(),
+        row,
+    })
+    .unwrap();
+    CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .expect("register runs inside with_store")
+            .borrow_mut()
+            .secrets
+            .insert(secret, "k".into())
+    });
 }
 
 pub(crate) fn rt() -> tokio::runtime::Runtime {
@@ -180,10 +196,6 @@ pub(crate) fn rt() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .unwrap()
-}
-
-pub(crate) fn ctx() -> ToolCtx {
-    ToolCtx::new(Arc::new(OrcaConfig::under(Path::new("/tmp"))))
 }
 
 #[cfg(test)]

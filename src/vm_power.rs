@@ -1,16 +1,6 @@
-//! `unraid.vm.power` — start/stop/reboot/pause/resume a libvirt VM through the
-//! Unraid GraphQL `vm { ... }` mutations.
-//!
-//! Dry-run unless `execute: true`, with admin required for both (see
-//! [`crate::authz`]). The mutation documents live here, not in `queries/`,
-//! because every `queries/` operation auto-surfaces as an ungated tool.
-
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::{Value, json};
 
-use crate::tools::surface_client;
-
-/// Actions and the `VmMutations` field each one calls.
 const ACTIONS: &[(&str, &str)] = &[
     ("start", "start"),
     ("stop", "stop"),
@@ -38,7 +28,6 @@ pub(crate) fn document(field: &str) -> String {
     format!("mutation VmPower($id: PrefixedID!) {{ vm {{ {field}(id: $id) }} }}")
 }
 
-/// Resolve `vm` (domain id, uuid-bearing id, or exact name) to the domain id.
 pub(crate) fn resolve_id(domains: &[(String, Option<String>)], vm: &str) -> Result<String> {
     if let Some((id, _)) = domains.iter().find(|(id, _)| id == vm) {
         return Ok(id.clone());
@@ -55,8 +44,6 @@ pub(crate) fn resolve_id(domains: &[(String, Option<String>)], vm: &str) -> Resu
     }
 }
 
-/// The mutation's boolean from `data`. GraphQL errors are already `Err` from
-/// the client; a missing/non-boolean field or `false` is an error here too.
 pub(crate) fn mutation_result(data: &Value, field: &str, action: &str) -> Result<()> {
     match data["vm"][field].as_bool() {
         Some(true) => Ok(()),
@@ -65,8 +52,7 @@ pub(crate) fn mutation_result(data: &Value, field: &str, action: &str) -> Result
     }
 }
 
-#[orca_struct(args)]
-#[serde(rename_all = "camelCase")]
+#[orca::object(args, rename_all = "camelCase")]
 pub struct UnraidVmPowerArgs {
     #[orca(description = "VM domain id or exact name.")]
     #[arg(long)]
@@ -76,16 +62,11 @@ pub struct UnraidVmPowerArgs {
     pub action: String,
     #[orca(description = "Registered unraid endpoint; optional when exactly one is registered.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub endpoint: Option<String>,
-    #[orca(description = "Apply the change. Without it the call only reports what it would do.")]
-    #[arg(long, default_value_t = false)]
-    #[serde(default)]
-    pub execute: bool,
 }
 
-#[orca_struct]
-#[serde(rename_all = "camelCase")]
+#[orca::object(rename_all = "camelCase")]
 pub struct VmPowerOutput {
     #[orca(description = "The VM's id.")]
     pub id: String,
@@ -95,13 +76,12 @@ pub struct VmPowerOutput {
     pub executed: bool,
 }
 
-#[orca_tool(
+#[orca::tool(
     id = "01a2924d-bf17-7d8a-be16-e3f8f2465f89",
     domain = "unraid",
     verb = "vm.power",
     role = "admin",
-    execute_gated = false,
-    description = "Change a VM's power state. Dry-run unless `execute: true`; admin is required for both."
+    description = "Change a VM's power state. Admin is required, dry run included."
 )]
 pub(crate) async fn unraid_vm_power(
     args: UnraidVmPowerArgs,
@@ -109,7 +89,7 @@ pub(crate) async fn unraid_vm_power(
 ) -> Result<VmPowerOutput> {
     require_admin("unraid.vm.power", ctx)?;
     let field = mutation_field(&args.action)?;
-    let client = surface_client(args.endpoint, None, None, None).await?;
+    let client = crate::instance::client(args.endpoint).await?;
     let domains: Vec<(String, Option<String>)> = client
         .vms()
         .await?
@@ -120,7 +100,7 @@ pub(crate) async fn unraid_vm_power(
         .map(|d| (d.id, d.name))
         .collect();
     let id = resolve_id(&domains, &args.vm)?;
-    if !args.execute {
+    if ctx.dry_run() {
         return Ok(VmPowerOutput {
             id,
             action: args.action,
@@ -218,7 +198,6 @@ mod tests {
                 vm: "pbs".into(),
                 action: "start".into(),
                 endpoint: None,
-                execute: false,
             };
             let ctx = crate::authz::test_ctx(role);
             let e = plugin_toolkit::reactor::block_on(unraid_vm_power(args, &ctx)).unwrap_err();

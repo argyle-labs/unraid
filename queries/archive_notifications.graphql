@@ -1,5 +1,0 @@
-mutation ArchiveNotifications($ids: [PrefixedID!]!) {
-  archiveNotifications(ids: $ids) {
-    __typename
-  }
-}

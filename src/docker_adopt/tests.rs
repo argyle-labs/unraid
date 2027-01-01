@@ -50,7 +50,6 @@ fn whisper() -> Fx {
     )
 }
 
-/// Real, already dockerMan-managed dockge.
 fn dockge() -> Fx {
     fx(
         include_str!("fixtures/fx-dockge.container.json"),
@@ -59,7 +58,6 @@ fn dockge() -> Fx {
     )
 }
 
-/// Synthetic compose-created container (dockge-like, before adoption).
 fn compose() -> Fx {
     fx(
         include_str!("fixtures/compose-synthetic.container.json"),
@@ -68,7 +66,6 @@ fn compose() -> Fx {
     )
 }
 
-/// Unraid's daemon log rotation on the fixture host (50m, 1 file).
 fn daemon_opts() -> BTreeMap<String, String> {
     [("max-size", "50m"), ("max-file", "1")]
         .into_iter()
@@ -136,18 +133,14 @@ fn gate_mode(plan: &AdoptPlan, rendered: &str, mode: DiffMode) -> (Vec<String>, 
     split_deltas(d, &Redactor::default())
 }
 
-/// The adopt gate: what dockerMan renders from orca's generated template.
 fn gate(plan: &AdoptPlan, rendered: &str) -> (Vec<String>, Vec<String>) {
     gate_mode(plan, rendered, DiffMode::Adopt)
 }
 
-/// The set_icon gate: what dockerMan renders from a template someone else wrote.
 fn gate_existing(plan: &AdoptPlan, rendered: &str) -> (Vec<String>, Vec<String>) {
     gate_mode(plan, rendered, DiffMode::SetIcon)
 }
 
-/// The fixture's real rendered command as dockerMan renders it once the
-/// template carries orca's ownership labels.
 fn labeled(f: &Fx) -> String {
     let flags: String = ownership::container_labels(f.c.short_name())
         .iter()
@@ -157,14 +150,10 @@ fn labeled(f: &Fx) -> String {
         .replacen(" create ", &format!(" create {flags}"), 1)
 }
 
-/// Escape like PHP's `escapeshellarg`, which dockerMan uses for every value.
 fn esc(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// What dockerMan's `xmlToCommand` emits for a template, in the order the
-/// real fixtures show: its own env, labels and pids limit first, then
-/// Configs, ExtraParams, image and PostArgs.
 fn simulate_render(t: &Template) -> String {
     let mut p = vec![
         "/usr/local/emhttp/plugins/dynamix.docker.manager/scripts/docker".to_string(),
@@ -210,8 +199,6 @@ fn simulate_render(t: &Template) -> String {
     p.join(" ")
 }
 
-// ── real fixtures: dockerMan's own rendered command vs the live container ──
-
 #[test]
 fn real_pbs_passes_the_gate() {
     let f = pbs();
@@ -225,8 +212,6 @@ fn real_pbs_passes_the_gate() {
         vec!["pids-limit unlimited -> 2048 (dockerMan default)"]
     );
 
-    // The hand-written template on willow omits --restart: fine for
-    // set_icon, which keeps that template's state, but adopt must keep it.
     let (blocking, intended) = gate_existing(&plan, &labeled(&f));
     assert!(blocking.is_empty(), "{blocking:?}");
     assert_eq!(
@@ -241,7 +226,6 @@ fn real_pbs_passes_the_gate() {
         blocking,
         vec![r#"restart: live Some("unless-stopped"), rendered None"#]
     );
-    // An old-id hostname that is not this container's own id is pinned.
     assert_eq!(plan.live.hostname.as_deref(), Some("62c7f1883665"));
     assert!(!plan.live.hostname_is_default);
 }
@@ -358,8 +342,6 @@ fn set_icon_refuses_unmanaged_and_moved_tags() {
     assert!(set_icon_blockers(&s)[1].contains("would switch images"));
 }
 
-// ── generated templates (secondary: simulated dockerMan render) ─────────────
-
 #[test]
 fn generated_pbs_template_round_trips() {
     let f = pbs();
@@ -440,8 +422,6 @@ fn pids_limit_other_than_unraids_is_carried_or_blocks() {
     );
 }
 
-// ── blockers ────────────────────────────────────────────────────────────────
-
 #[test]
 fn moved_image_tag_blocks() {
     let f = pbs();
@@ -498,8 +478,6 @@ fn template_name_collisions_block() {
     ];
     assert_eq!(template_collisions("pbs", &t).len(), 2);
 }
-
-// ── compose ─────────────────────────────────────────────────────────────────
 
 fn compose_snapshot() -> Snapshot {
     let f = compose();
@@ -622,8 +600,6 @@ fn compose_stack_kept_unless_rooted_with_compose_file_and_unmounted() {
     );
 }
 
-// ── migrate-volumes ─────────────────────────────────────────────────────────
-
 #[test]
 fn migrate_rewrites_paths_and_orders_steps() {
     let f = pbs();
@@ -694,8 +670,6 @@ fn migrate_refuses_unsafe_volumes() {
     );
 }
 
-// ── autostart and cleanup scope ─────────────────────────────────────────────
-
 #[test]
 fn stopped_autostart_container_stays_stopped_across_rebuild() {
     let mut f = pbs();
@@ -733,8 +707,6 @@ fn cleanup_only_targets_the_containers_own_anonymous_volumes() {
     }));
     assert!(!plan.steps.iter().any(|x| x.action().contains("prune")));
 }
-
-// ── secrets ─────────────────────────────────────────────────────────────────
 
 #[test]
 fn secrets_are_masked_in_every_output() {
@@ -781,16 +753,12 @@ fn ampersands_are_double_escaped_for_dockerman() {
     assert!(blocking.is_empty(), "{blocking:?}");
 }
 
-// ── apply path, against a mock host ─────────────────────────────────────────
-
 struct Mock {
     calls: Mutex<Vec<String>>,
     ops: Mutex<Vec<PrivilegedOp>>,
     fail_on: Option<&'static str>,
-    /// `docker stop`/`start` flip its running state.
     container: Mutex<ContainerInspect>,
     image: ImageInspect,
-    /// Output of a call with this prefix.
     outputs: Vec<(String, String)>,
 }
 
@@ -924,7 +892,6 @@ async fn failure_before_rebuild_rolls_back_this_runs_changes() {
     );
     assert!(!err.contains("hunter2"), "{err}");
 
-    // Every op that names a backup or a copy carries this run's id/nonce.
     for op in mock.ops.lock().unwrap().iter() {
         match op {
             PrivilegedOp::WriteTemplate { backup_id, .. }
@@ -948,7 +915,6 @@ async fn migrated_copies_are_exposed_right_before_the_rebuild() {
     f.c.state.running = true;
     f.c.state.status = "running".into();
     let mut plan = plan_adopt(&snapshot(&f), &opts(None, true));
-    // The mock returns the same container after rebuild; verify against it.
     let (live, _) = live_spec(&f.c, &f.img);
     for st in plan.steps.iter_mut() {
         if let Step::VerifyManaged { expect, .. } = st {
@@ -1112,7 +1078,6 @@ async fn a_non_admin_dry_run_never_reaches_root() {
 async fn failure_after_rebuild_gives_recovery_not_rollback() {
     let f = pbs();
     let plan = plan_adopt(&snapshot(&f), &opts(None, false));
-    // The mock container lacks the dockerman label, so verification fails.
     let mock = Mock::new(f.c.clone(), f.img.clone(), None);
     let err = apply(&mock, &ctx(&plan, &f), &plan.steps)
         .await
@@ -1180,8 +1145,6 @@ async fn set_icon_applies_end_to_end_on_a_managed_container() {
     );
 }
 
-// ── shared ──────────────────────────────────────────────────────────────────
-
 #[test]
 fn status_reports_template_icon_and_volumes() {
     let f = pbs();
@@ -1224,45 +1187,8 @@ fn names_are_validated() {
     }
 }
 
-#[test]
-fn tools_are_registered_with_their_own_execute_opt_in() {
-    use plugin_toolkit::tool_registry::{INVENTORY_DISPATCHER, registered_tools};
-    let tool = |n: &str| registered_tools().iter().find(|t| t.name() == n);
-    for n in [
-        "unraid.docker.status",
-        "unraid.docker.set_icon",
-        "unraid.docker.adopt",
-    ] {
-        assert!(tool(n).is_some(), "{n} not registered");
-    }
-    assert_eq!(
-        tool("unraid.docker.status").map(|t| t.required_role()),
-        Some("any")
-    );
-    let defs: Vec<plugin_toolkit::abi::ToolDef> = plugin_toolkit::serde_json::from_str(
-        &plugin_toolkit::tool_manifest::manifest_for(&INVENTORY_DISPATCHER, "unraid.").unwrap(),
-    )
-    .unwrap();
-    for n in ["unraid.docker.set_icon", "unraid.docker.adopt"] {
-        let t = tool(n).unwrap();
-        assert_eq!(t.required_role(), "admin");
-        assert!(!t.execute_gated(), "{n} must own its execute flag");
-        let def = defs.iter().find(|d| d.name == n).unwrap();
-        assert!(
-            def.input_schema
-                .get("properties")
-                .and_then(|p| p.get("execute"))
-                .is_some_and(|e| e.is_object()),
-            "{n}"
-        );
-    }
-}
-
-// ── ownership labels and anonymous volumes ──────────────────────────────────
-
 const ANON: &str = "0f3a5c0e9b7d4e21a6c8b2f1d3e5a7c9b1d3f5e7a9c1b3d5f7e9a1c3b5d7f9e1";
 
-/// pbs with an extra anonymous volume at `/var/cache/pbs`.
 fn with_anonymous(f: &mut Fx) -> Snapshot {
     f.c.mounts.push(MountPoint {
         kind: "volume".into(),
@@ -1315,7 +1241,6 @@ fn adopt_labels_the_container_and_converts_anonymous_volumes() {
         ]
     );
 
-    // The template mounts the new volume by name and never the hex one.
     assert!(!plan.template_xml.contains(ANON), "{}", plan.template_xml);
     assert!(
         plan.template.extra_params.contains(
@@ -1337,7 +1262,6 @@ fn adopt_labels_the_container_and_converts_anonymous_volumes() {
         );
     }
 
-    // The fidelity gate passes: the labels and the new volume are intended.
     let rendered = simulate_render(&plan.template);
     let (blocking, intended) = gate(&plan, &rendered);
     assert!(blocking.is_empty(), "{blocking:?}");
@@ -1380,7 +1304,6 @@ fn adopt_labels_the_container_and_converts_anonymous_volumes() {
     assert!(plan.steps.contains(&Step::RemoveOwnAnonymousVolumes {
         candidates: vec![ANON.into()]
     }));
-    // The dry-run plan names each label written to the new volume.
     let detail = plan
         .steps
         .iter()
@@ -1429,7 +1352,6 @@ fn a_rerun_reuses_its_own_empty_volume_and_refuses_a_foreign_one() {
     );
 }
 
-/// dockge's template as dockerMan has it, with an anonymous volume added.
 fn dockge_template() -> String {
     "<?xml version=\"1.0\"?>\n<Container version=\"2\">\n  <Name>dockge</Name>\n  \
      <Repository>louislam/dockge:1</Repository>\n  <Network>bridge</Network>\n  \
@@ -1480,7 +1402,6 @@ fn set_icon_writes_labels_and_converts_path_entries_idempotently() {
         "anonymous volume {ANON} at /cache -> volume dockge_cache"
     )));
 
-    // dockerMan's render of the patched template passes the gate.
     let rendered = format!(
         "{} {}",
         f.rendered.trim().trim_end_matches("'louislam/dockge:1'"),
@@ -1493,8 +1414,6 @@ fn set_icon_writes_labels_and_converts_path_entries_idempotently() {
     let (blocking, _) = gate_spec(&p.target, &f, &rendered);
     assert!(blocking.is_empty(), "{blocking:?}");
 
-    // Once applied, the live container has the labels and the named volume:
-    // a second set_icon patch changes nothing.
     let mut after = f.c.clone();
     after
         .config
@@ -1628,7 +1547,6 @@ fn set_icon_summary_names_only_what_is_applied() {
     assert!(s.contains("nothing to change; not applied: x: why"), "{s}");
 }
 
-/// `docker volume inspect` output for a volume carrying `labels`.
 fn volume_json(name: &str, labels: &BTreeMap<String, String>, created: &str) -> String {
     serde_json::json!([{
         "Name": name, "Driver": "local",
@@ -1730,7 +1648,6 @@ async fn a_created_volume_must_be_this_runs() {
         volume: "v".into(),
         labels: pbs_labels(),
     };
-    // Someone else created `v` first; `docker volume create` still succeeds.
     let mock = Mock::new(f.c.clone(), f.img.clone(), None).with_output(
         "docker volume inspect",
         &volume_json("v", &BTreeMap::new(), "t"),
@@ -1741,7 +1658,6 @@ async fn a_created_volume_must_be_this_runs() {
     assert!(cx.state.lock().unwrap().created.is_empty());
     assert!(!err.contains("remove volume"), "{err}");
 
-    // Right labels but data in it: also not this run's.
     let mock = Mock::new(f.c.clone(), f.img.clone(), None)
         .with_output(
             "docker volume inspect",
@@ -1783,7 +1699,6 @@ async fn create_volume_refuses_an_existing_volume() {
         .to_string();
     assert!(err.contains("volume pbs_data already exists"), "{err}");
     assert!(!mock.calls().iter().any(|c| c.contains("volume create")));
-    // Only an exact name match counts.
     let mock = Mock::new(f.c.clone(), f.img.clone(), None)
         .with_output("docker volume ls", "pbs_data_other\n")
         .with_output(
@@ -1858,7 +1773,6 @@ async fn old_volumes_are_removed_only_when_unchanged_since_their_copy() {
         )),
         "{detail}"
     );
-    // Converted volumes are compared with their extended attributes.
     assert!(
         mock.ops
             .lock()
@@ -1937,7 +1851,6 @@ async fn a_container_started_after_the_copy_is_not_rebuilt() {
     let s = with_anonymous(&mut f);
     let plan = plan_adopt(&s, &opts(None, false));
     let mock = Mock::new(f.c.clone(), f.img.clone(), None);
-    // Running, as if something started it after the copy.
     let err = apply(
         &mock,
         &ctx(&plan, &f),

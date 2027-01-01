@@ -1,85 +1,25 @@
-//! Detection + remediation for the Unraid conditions that make a UPS-triggered
-//! shutdown hang and erase its own evidence.
-//!
-//! Background: an Unraid host can accept a UPS shutdown, tear down networking,
-//! then wedge forever on the array unmount because the force-unmount safety net
-//! (`shutdownTimeout`) is missing or too high — and since `/var/log/syslog` is
-//! tmpfs, the power-cycle needed to recover erases the record of what hung.
-//!
-//! This provider runs **on the Unraid peer** (like penguin reads local sysfs),
-//! so host-local flash config (`/boot/config/*.cfg`) and `/proc` are read and
-//! written directly. The GraphQL client is used only for array/docker/vm state
-//! the API exposes. Everything is synchronous except the GraphQL check, whose
-//! async work is driven on the toolkit's shared runtime; the core proxy runs the
-//! whole op on a blocking pool.
-//!
-//! Config-writing repairs are `privileged: true`, `automatic: false`
-//! (suggest-then-confirm) and idempotent — re-running a repair on an
-//! already-correct config is a no-op that reports success. Report-only checks
-//! (`array-unmount-blockers`, `unclean-shutdown`) carry no [`RepairSpec`].
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use plugin_toolkit::contract::diagnostics::{
-    DiagnoseArgs, Finding, RepairArgs, RepairOutcome, RepairSpec, Severity,
-};
+use plugin_toolkit::contract::Remediation;
+use plugin_toolkit::contract::diagnostics::{DiagnoseArgs, Finding, Severity};
+use plugin_toolkit::prelude::ManualSteps;
 use plugin_toolkit::reactor;
 use plugin_toolkit::serde_json;
 
 use crate::Client;
-use crate::endpoint::{EndpointRow, endpoint_db, resolve_config};
+use crate::instance::{self, Instance, resolve_config};
 
-/// Unraid flash config that holds `shutdownTimeout`.
 const DISK_CFG: &str = "/boot/config/disk.cfg";
-/// Unraid flash config for the syslog server (Settings → Syslog Server).
 const RSYSLOG_CFG: &str = "/boot/config/rsyslog.cfg";
 
-/// Force-unmount safety-net ceiling, in seconds. Above this (or disabled) the
-/// array unmount can wedge past any reasonable UPS runtime; this is also the
-/// value the repair writes.
 const SHUTDOWN_TIMEOUT_MAX: u64 = 120;
 
-/// Placeholder remote-syslog target the repair writes when none is set. A real
-/// fleet host is supplied via the `UNRAID_REMOTE_SYSLOG` env at deploy time —
-/// never hardcoded here (open-source repo).
-const DEFAULT_REMOTE_SYSLOG: &str = "remote-syslog-host";
-/// Env override for the remote-syslog target the `syslog-mirror` repair sets.
-const REMOTE_SYSLOG_ENV: &str = "UNRAID_REMOTE_SYSLOG";
-
-/// Unraid persists its Samba passdb to flash here; the live daemon reads/writes
-/// [`RUNTIME_SMBPASSWD`] instead, so this is the copy a reboot restores. Its
-/// presence is also the tell-tale that we are running on an Unraid host.
 const FLASH_SMBPASSWD: &str = "/boot/config/smbpasswd";
-/// The passdb smbd actually serves from at runtime. A plain `smbpasswd` writes
-/// here only — it is never propagated back to [`FLASH_SMBPASSWD`].
 const RUNTIME_SMBPASSWD: &str = "/var/lib/samba/private/smbpasswd";
-/// Unix account database, read for the passdb→unix mapping check and written
-/// (in place) by the Mode-1 heal.
-const PASSWD_FILE: &str = "/etc/passwd";
-/// Unix group database the managed SMB user's membership is converged in.
-const GROUP_FILE: &str = "/etc/group";
-/// Group the managed SMB user must belong to (the willow incident: `orca` was
-/// absent from `users`/gid 100 despite `/boot/config/go` claiming otherwise).
-const EXPECTED_GROUP: &str = "users";
-/// Primary gid written when (re)creating a managed SMB unix user.
-const EXPECTED_GID: u32 = 100;
-/// Samba control script; a `restart` rebuilds smbd's passdb→unix mapping cache.
-const RC_SAMBA: &str = "/etc/rc.d/rc.samba";
-/// Optional override for the managed-user list (comma/space separated). The
-/// primary source is the account list parsed from [`FLASH_SMBPASSWD`].
 const SMB_USERS_ENV: &str = "UNRAID_SMB_USERS";
 
-// ── diagnose ─────────────────────────────────────────────────────────────────
-
-/// Run every check and return the findings as JSON (`Vec<Finding>`). The
-/// `provider` filter is applied core-side, so args are only validated here.
-/// Typed `diagnostics.diagnose` for the [`DiagnosticsProvider`] facet: run every
-/// power-loss / logging / samba-mapping check and return the findings. Async to
-/// match the trait; the checks themselves are synchronous flash-config reads.
-///
-/// [`DiagnosticsProvider`]: plugin_toolkit::contract::diagnostics::DiagnosticsProvider
 pub async fn diagnose_typed(_args: DiagnoseArgs) -> Vec<Finding> {
     [
         check_shutdown_timeout(DISK_CFG),
@@ -113,12 +53,10 @@ pub async fn diagnose_typed(_args: DiagnoseArgs) -> Vec<Finding> {
     .collect()
 }
 
-/// An enabled endpoint and its client, or why no client could be built.
 type ResolvedEndpoint = (String, Result<Client, String>);
 
-/// Resolve every enabled endpoint once and run the API-backed checks on it.
 async fn check_api_endpoints() -> Vec<Finding> {
-    let Ok(rows) = endpoint_db::list() else {
+    let Ok(rows) = instance::all() else {
         return Vec::new();
     };
     let mut eps: Vec<ResolvedEndpoint> = Vec::new();
@@ -134,8 +72,6 @@ async fn check_api_endpoints() -> Vec<Finding> {
     out
 }
 
-/// Per-device array health from each endpoint's `array` query. An endpoint that
-/// could not be resolved is already reported by `vm-manager`.
 async fn check_disk_health(eps: &[ResolvedEndpoint]) -> Vec<Finding> {
     let mut out = Vec::new();
     for (name, client) in eps {
@@ -148,18 +84,6 @@ async fn check_disk_health(eps: &[ResolvedEndpoint]) -> Vec<Finding> {
     out
 }
 
-/// Report each endpoint's VM Manager state.
-///
-/// Exists because "VMs are disabled" and "the VM query broke" are indistinguishable
-/// on the wire (both arrive as `INTERNAL_SERVER_ERROR`), and conflating them is
-/// wrong in both directions: a deliberately VM-less host reads as permanently
-/// broken, and a genuinely broken one can hide behind a reassuring "disabled".
-///
-/// Severity follows intent, not the wire shape:
-/// - Enabled  -> `Ok`
-/// - Disabled -> `Info` plus activation instructions. NOT a defect: an operator
-///   chose this, and a host that is itself a VM often cannot do otherwise.
-/// - Unavailable -> `Warn`. The query genuinely failed and something is wrong.
 async fn check_vm_manager(eps: &[ResolvedEndpoint]) -> Vec<Finding> {
     let mut out = Vec::new();
     for (name, client) in eps {
@@ -223,8 +147,6 @@ fn finding_vm_manager(
     }
 }
 
-/// JSON-string wrapper over [`diagnose_typed`], retained for tests / any direct
-/// callers. The facet uses the typed path.
 pub fn diagnose(args_json: &str) -> Result<String, String> {
     let args: DiagnoseArgs = if args_json.trim().is_empty() {
         DiagnoseArgs::default()
@@ -235,52 +157,69 @@ pub fn diagnose(args_json: &str) -> Result<String, String> {
     serde_json::to_string(&findings).map_err(|e| format!("encode findings: {e}"))
 }
 
+pub const KINDS: &[&str] = &[
+    "array-unmount-blockers",
+    "cifs-mapposix",
+    "cifs-no-mapposix",
+    "container-zombies",
+    "disk-health",
+    "docker-vm-autostart",
+    "fuse-dstate",
+    "host-settings",
+    "libvirt-stack",
+    "nfs-all-squash",
+    "nfs-fsid",
+    "samba-account-mapping",
+    "samba-passdb-flash",
+    "shfs-cpu",
+    "shutdown-timeout",
+    "smb-share-security",
+    "syslog-mirror",
+    "unclean-shutdown",
+    "vm-inventory",
+    "vm-manager",
+    "zfs-pool-state",
+];
+
+#[cfg(test)]
+pub(crate) fn id(f: &Finding) -> String {
+    if f.kind.0 == f.subject {
+        f.subject.clone()
+    } else {
+        format!("{}::{}", f.kind.0, f.subject)
+    }
+}
+
 pub(crate) fn finding(
-    id: &str,
+    kind: &str,
     severity: Severity,
-    title: &str,
+    cause: &str,
     detail: String,
-    repair: Option<RepairSpec>,
+    fix: Option<Remediation>,
 ) -> Finding {
     Finding {
-        id: id.to_string(),
-        provider: crate::PROVIDER.to_string(),
+        source: crate::PROVIDER.to_string(),
+        kind: kind.split_once("::").map_or(kind, |(k, _)| k).into(),
+        subject: kind.split_once("::").map_or(kind, |(_, s)| s).to_string(),
         severity,
-        title: title.to_string(),
+        cause: cause.to_string(),
         detail,
-        repair,
+        remediation: fix.into_iter().collect(),
     }
 }
 
-/// A config-writing repair: privileged (writes flash config) and non-automatic
-/// (suggest-then-confirm). unraid repairs in place — no unit delegation.
-fn config_repair(id: &str, description: &str) -> RepairSpec {
-    RepairSpec {
-        id: id.to_string(),
-        description: description.to_string(),
-        automatic: false,
-        privileged: true,
-        delegate: None,
-    }
+fn manual_fix(description: &str) -> Remediation {
+    Remediation::Manual(ManualSteps::new(description))
 }
 
-// ── checks ───────────────────────────────────────────────────────────────────
-
-/// The force-unmount safety net: `shutdownTimeout` in `disk.cfg`. Missing/`0`
-/// (disabled) or higher than [`SHUTDOWN_TIMEOUT_MAX`] means a wedged array
-/// unmount is never force-completed — *the* reason a UPS shutdown hangs forever.
 fn check_shutdown_timeout(path: &str) -> Option<Finding> {
     let cfg = match read_key_value_cfg(path) {
         Ok(c) => c,
-        // No flash config here → not an Unraid host / not running on the peer.
         Err(_) => return None,
     };
-    let repair = Some(config_repair(
-        "shutdown-timeout",
-        &format!(
-            "Set shutdownTimeout={SHUTDOWN_TIMEOUT_MAX} in {DISK_CFG} (force-unmount safety net)"
-        ),
-    ));
+    let repair = Some(manual_fix(&format!(
+        "Set shutdownTimeout={SHUTDOWN_TIMEOUT_MAX} in {DISK_CFG} (force-unmount safety net)"
+    )));
     match cfg.get("shutdownTimeout").map(|v| v.parse::<u64>()) {
         None => Some(finding(
             "shutdown-timeout",
@@ -328,10 +267,6 @@ fn check_shutdown_timeout(path: &str) -> Option<Finding> {
     }
 }
 
-/// Survivable logging: syslog must mirror to flash (`MIRROR`) AND ship to a
-/// remote target (`REMOTESERVER`), so the evidence of a hung shutdown survives
-/// the power-cycle that recovery requires (syslog is tmpfs) and total loss of
-/// the host.
 fn check_syslog_mirror(path: &str) -> Option<Finding> {
     let cfg = match read_key_value_cfg(path) {
         Ok(c) => c,
@@ -340,13 +275,10 @@ fn check_syslog_mirror(path: &str) -> Option<Finding> {
     let mirror_on = cfg.get("MIRROR").is_some_and(|v| is_truthy(v));
     let remote = cfg.get("REMOTESERVER").map(String::as_str).unwrap_or("");
     let remote_on = !remote.is_empty();
-    let repair = Some(config_repair(
-        "syslog-mirror",
-        &format!(
-            "Enable mirror-to-flash and set a remote syslog target in {RSYSLOG_CFG} \
+    let repair = Some(manual_fix(&format!(
+        "Enable mirror-to-flash and set a remote syslog target in {RSYSLOG_CFG} \
              (survivable logging across a power-cycle)"
-        ),
-    ));
+    )));
     if mirror_on && remote_on {
         return Some(finding(
             "syslog-mirror",
@@ -376,10 +308,6 @@ fn check_syslog_mirror(path: &str) -> Option<Finding> {
     ))
 }
 
-/// Array-unmount blockers: processes holding open files under the array mounts.
-/// Walks `/proc/*/fd` for symlink targets under `/mnt/user`, `/mnt/disk*`,
-/// `/mnt/cache*`. Suggest-only (no auto-repair): killing holders is operator
-/// judgement, so this reports the offenders and ordered-stop guidance.
 fn check_array_unmount_blockers(proc_root: &str) -> Option<Finding> {
     let blockers = array_fd_blockers(proc_root);
     if blockers.is_empty() {
@@ -410,13 +338,9 @@ fn check_array_unmount_blockers(proc_root: &str) -> Option<Finding> {
     ))
 }
 
-/// Autostart Docker containers (and running VMs) that stall an array stop. The
-/// 7.3.1 `VmDomain` type exposes no autostart flag, so VMs are flagged only when
-/// currently running. Suggest-only: disabling autostart is an operator choice.
 fn check_docker_vm_autostart() -> Option<Finding> {
-    let rows = match endpoint_db::list() {
+    let rows = match instance::all() {
         Ok(r) => r.into_iter().filter(|e| e.enabled).collect::<Vec<_>>(),
-        // No endpoint registry (not on the peer / not configured) → skip.
         Err(_) => return None,
     };
     if rows.is_empty() {
@@ -433,7 +357,6 @@ fn check_docker_vm_autostart() -> Option<Finding> {
                 None,
             ));
         }
-        // Couldn't read state — inconclusive, not a clean pass.
         return Some(finding(
             "docker-vm-autostart",
             Severity::Info,
@@ -458,11 +381,8 @@ fn check_docker_vm_autostart() -> Option<Finding> {
     ))
 }
 
-/// Unclean shutdown / parity check in progress. Info only: the last parity
-/// history entry flags whether the array is mid-check (a running or correcting
-/// parity check is the tell-tale of an unclean boot / forced resync).
 fn check_unclean_shutdown() -> Option<Finding> {
-    let rows = match endpoint_db::list() {
+    let rows = match instance::all() {
         Ok(r) => r.into_iter().filter(|e| e.enabled).collect::<Vec<_>>(),
         Err(_) => return None,
     };
@@ -490,75 +410,6 @@ fn check_unclean_shutdown() -> Option<Finding> {
     }
 }
 
-// ── repair ───────────────────────────────────────────────────────────────────
-
-/// Run one repair by id and return a [`RepairOutcome`] as JSON.
-/// Typed `diagnostics.repair` for the [`DiagnosticsProvider`] facet: run the
-/// requested in-place flash-config repair and report the outcome. Synchronous
-/// (file writes), idempotent, and non-automatic (suggest-then-confirm upstream).
-///
-/// [`DiagnosticsProvider`]: plugin_toolkit::contract::diagnostics::DiagnosticsProvider
-pub fn repair_typed(args: RepairArgs) -> RepairOutcome {
-    let (ok, message) = match args.repair_id.as_str() {
-        "shutdown-timeout" => repair_shutdown_timeout(DISK_CFG),
-        "syslog-mirror" => repair_syslog_mirror(RSYSLOG_CFG),
-        "samba-account-mapping" => repair_samba_account_mapping(RUNTIME_SMBPASSWD),
-        "samba-passdb-flash" => repair_samba_passdb_flash(RUNTIME_SMBPASSWD, FLASH_SMBPASSWD),
-        other => (false, format!("unraid has no repair '{other}'")),
-    };
-    RepairOutcome {
-        id: args.repair_id,
-        provider: crate::PROVIDER.to_string(),
-        ok,
-        message,
-    }
-}
-
-/// JSON-string wrapper over [`repair_typed`], retained for tests / any direct
-/// callers. The facet uses the typed path.
-pub fn repair(args_json: &str) -> Result<String, String> {
-    let args: RepairArgs =
-        serde_json::from_str(args_json).map_err(|e| format!("invalid repair args: {e}"))?;
-    serde_json::to_string(&repair_typed(args)).map_err(|e| format!("encode outcome: {e}"))
-}
-
-/// Set `shutdownTimeout=SHUTDOWN_TIMEOUT_MAX` in `disk.cfg`. Idempotent: rewrites
-/// the key in place (or appends it) and is a no-op when already correct.
-fn repair_shutdown_timeout(path: &str) -> (bool, String) {
-    let want = SHUTDOWN_TIMEOUT_MAX.to_string();
-    match set_cfg_keys(path, &[("shutdownTimeout", &want)]) {
-        Ok(false) => (
-            true,
-            format!("shutdownTimeout already {want}s in {path} (no change)"),
-        ),
-        Ok(true) => (true, format!("set shutdownTimeout={want}s in {path}")),
-        Err(e) => (false, e),
-    }
-}
-
-/// Enable mirror-to-flash and set a remote syslog target in `rsyslog.cfg`.
-/// Idempotent: only writes keys that differ. The remote target comes from the
-/// `UNRAID_REMOTE_SYSLOG` env (a fleet host at deploy time), never hardcoded.
-fn repair_syslog_mirror(path: &str) -> (bool, String) {
-    let remote =
-        std::env::var(REMOTE_SYSLOG_ENV).unwrap_or_else(|_| DEFAULT_REMOTE_SYSLOG.to_string());
-    match set_cfg_keys(path, &[("MIRROR", "yes"), ("REMOTESERVER", &remote)]) {
-        Ok(false) => (
-            true,
-            format!("mirror-to-flash on and remote '{remote}' already set in {path} (no change)"),
-        ),
-        Ok(true) => (
-            true,
-            format!("enabled mirror-to-flash and set remote syslog target '{remote}' in {path}"),
-        ),
-        Err(e) => (false, e),
-    }
-}
-
-// ── samba passdb→unix mapping ──────────────────────────────
-
-/// One account row from an Unraid/Samba `smbpasswd` file: the uid the passdb
-/// believes the user maps to and the NT hash it authenticates against.
 #[derive(Debug, PartialEq, Eq)]
 struct SmbEntry {
     user: String,
@@ -566,9 +417,6 @@ struct SmbEntry {
     nt_hash: String,
 }
 
-/// Parse an `smbpasswd` file (`user:uid:LM:NT:flags:LCT:` per line). Blank/`#`
-/// lines and malformed rows are skipped; NT hashes are upper-cased so later
-/// comparisons are case-stable.
 fn parse_smbpasswd(text: &str) -> Vec<SmbEntry> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -593,12 +441,10 @@ fn parse_smbpasswd(text: &str) -> Vec<SmbEntry> {
     out
 }
 
-/// The passdb uid recorded for `user`, if present.
 fn smb_uid(entries: &[SmbEntry], user: &str) -> Option<u32> {
     entries.iter().find(|e| e.user == user).map(|e| e.uid)
 }
 
-/// The NT hash recorded for `user`, if present.
 fn smb_nt_hash<'a>(entries: &'a [SmbEntry], user: &str) -> Option<&'a str> {
     entries
         .iter()
@@ -606,8 +452,6 @@ fn smb_nt_hash<'a>(entries: &'a [SmbEntry], user: &str) -> Option<&'a str> {
         .map(|e| e.nt_hash.as_str())
 }
 
-/// Managed SMB users: the `UNRAID_SMB_USERS` override (comma/space separated)
-/// when set and non-empty, else every account in the flash passdb.
 fn managed_users(flash_text: &str, env_override: Option<String>) -> Vec<String> {
     if let Some(raw) = env_override {
         let users: Vec<String> = raw
@@ -626,25 +470,16 @@ fn managed_users(flash_text: &str, env_override: Option<String>) -> Vec<String> 
         .collect()
 }
 
-/// Per-user verdict for the passdb→unix mapping check. `Ok` = passdb uid,
-/// getent uid, and NT hashes all agree.
 #[derive(Debug, PartialEq, Eq)]
 enum MappingVerdict {
     Ok,
-    /// Mode 1: the passdb maps `user` to `passdb_uid` but the unix account is
-    /// missing (`getent` = None) or maps to a different uid — smbd caches the
-    /// broken mapping and every fresh tree-connect is denied (`rc=-13`).
     Corrupt {
         passdb_uid: u32,
         getent: Option<u32>,
     },
-    /// Mode 2: the user's NT hash on flash differs from the running passdb, so a
-    /// reboot restores the stale flash copy and re-breaks auth.
     FlashDivergence,
 }
 
-/// Classify one managed user. Mode-1 corruption outranks Mode-2 divergence: a
-/// broken mapping denies auth *now*; the flash revert only bites on reboot.
 fn classify_user(
     passdb_uid: Option<u32>,
     getent_uid: Option<u32>,
@@ -667,12 +502,7 @@ fn classify_user(
     MappingVerdict::Ok
 }
 
-/// Detect the two faults behind `mount error(13)` / `reconnect tcon failed
-/// rc=-13`: a corrupt passdb→unix mapping (Mode 1, Crit) and an NT hash that
-/// diverges between the running passdb and flash (Mode 2, Warn). Off-box (no
-/// flash passdb) this is a no-op.
 fn check_samba_account_mapping(flash_path: &str, runtime_path: &str) -> Option<Finding> {
-    // Gate: no flash passdb → not an Unraid host / not on the peer.
     let flash_text = fs::read_to_string(flash_path).ok()?;
     let runtime_text = fs::read_to_string(runtime_path).unwrap_or_default();
     let flash = parse_smbpasswd(&flash_text);
@@ -708,8 +538,7 @@ fn check_samba_account_mapping(flash_path: &str, runtime_path: &str) -> Option<F
                  (re)created at its passdb uid and samba restarted once.",
                 corrupt.join(", ")
             ),
-            Some(config_repair(
-                "samba-account-mapping",
+            Some(manual_fix(
                 "Ensure the managed SMB unix user exists at its passdb uid + group, then restart \
                  samba once (briefly drops SMB serving)",
             )),
@@ -726,12 +555,9 @@ fn check_samba_account_mapping(flash_path: &str, runtime_path: &str) -> Option<F
                  copy and re-breaks SMB auth.",
                 diverged.join(", ")
             ),
-            Some(config_repair(
-                "samba-passdb-flash",
-                &format!(
-                    "Propagate the running passdb to flash ({flash_path}) so it survives a reboot"
-                ),
-            )),
+            Some(manual_fix(&format!(
+                "Propagate the running passdb to flash ({flash_path}) so it survives a reboot"
+            ))),
         ));
     }
     Some(finding(
@@ -746,8 +572,6 @@ fn check_samba_account_mapping(flash_path: &str, runtime_path: &str) -> Option<F
     ))
 }
 
-/// Look up the unix uid for `user` via `getent passwd`. `None` when the account
-/// is absent (or getent is unavailable, e.g. off-box under test).
 fn getent_uid(user: &str) -> Option<u32> {
     let out = std::process::Command::new("getent")
         .arg("passwd")
@@ -760,197 +584,11 @@ fn getent_uid(user: &str) -> Option<u32> {
     parse_getent_uid(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Parse the uid (3rd colon field) from a `getent passwd` line.
 fn parse_getent_uid(line: &str) -> Option<u32> {
     line.trim().split(':').nth(2)?.parse().ok()
 }
 
-/// Mode-1 heal: ensure each managed SMB unix user exists at its passdb uid and
-/// is in the expected group, then restart samba once so smbd rebuilds the
-/// mapping. The account is (re)written in place at the passdb uid — never a
-/// freshly allocated uid — and no password is touched. A no-op (still `ok`)
-/// when the unix accounts already match.
-fn repair_samba_account_mapping(runtime_path: &str) -> (bool, String) {
-    let runtime_text = match fs::read_to_string(runtime_path) {
-        Ok(t) => t,
-        Err(e) => return (false, format!("read {runtime_path}: {e}")),
-    };
-    let flash_text = fs::read_to_string(FLASH_SMBPASSWD).unwrap_or_default();
-    let runtime = parse_smbpasswd(&runtime_text);
-    let users = managed_users(&flash_text, std::env::var(SMB_USERS_ENV).ok());
-
-    let mut actions = Vec::new();
-    for user in &users {
-        let Some(uid) = smb_uid(&runtime, user) else {
-            continue;
-        };
-        if getent_uid(user) != Some(uid) {
-            match ensure_passwd_user(PASSWD_FILE, user, uid, EXPECTED_GID) {
-                Ok(true) => actions.push(format!("set unix user {user} to uid {uid}")),
-                Ok(false) => {}
-                Err(e) => return (false, e),
-            }
-        }
-        match ensure_group_member(GROUP_FILE, EXPECTED_GROUP, user) {
-            Ok(true) => actions.push(format!("added {user} to group {EXPECTED_GROUP}")),
-            Ok(false) => {}
-            Err(e) => return (false, e),
-        }
-    }
-
-    if actions.is_empty() {
-        return (
-            true,
-            "unix accounts already match the passdb; no change".to_string(),
-        );
-    }
-    if let Err(e) = restart_samba() {
-        return (false, format!("{}; but {e}", actions.join("; ")));
-    }
-    (true, format!("{}; restarted samba", actions.join("; ")))
-}
-
-/// Mode-2 heal: propagate the running passdb to flash so it survives a reboot.
-/// Backs the flash copy up to `.bak`, copies runtime→flash, then verifies the
-/// managed users' NT hashes now agree. A no-op (still `ok`) when they already
-/// match.
-fn repair_samba_passdb_flash(runtime_path: &str, flash_path: &str) -> (bool, String) {
-    let runtime_text = match fs::read_to_string(runtime_path) {
-        Ok(t) => t,
-        Err(e) => return (false, format!("read {runtime_path}: {e}")),
-    };
-    let flash_text = match fs::read_to_string(flash_path) {
-        Ok(t) => t,
-        Err(e) => return (false, format!("read {flash_path}: {e}")),
-    };
-    let users = managed_users(&flash_text, std::env::var(SMB_USERS_ENV).ok());
-    if !passdb_diverges(&runtime_text, &flash_text, &users) {
-        return (
-            true,
-            format!("flash passdb {flash_path} already matches runtime; no change"),
-        );
-    }
-    let bak = format!("{flash_path}.bak");
-    if let Err(e) = fs::copy(flash_path, &bak) {
-        return (false, format!("back up {flash_path} → {bak}: {e}"));
-    }
-    if let Err(e) = fs::copy(runtime_path, flash_path) {
-        return (false, format!("copy {runtime_path} → {flash_path}: {e}"));
-    }
-    let flash_after = fs::read_to_string(flash_path).unwrap_or_default();
-    if passdb_diverges(&runtime_text, &flash_after, &users) {
-        return (
-            false,
-            format!("copied {runtime_path} → {flash_path} but hashes still diverge"),
-        );
-    }
-    (
-        true,
-        format!("propagated running passdb to {flash_path} (backup at {bak})"),
-    )
-}
-
-/// Whether any managed user's NT hash differs between the two passdb texts.
-fn passdb_diverges(runtime_text: &str, flash_text: &str, users: &[String]) -> bool {
-    let runtime = parse_smbpasswd(runtime_text);
-    let flash = parse_smbpasswd(flash_text);
-    users.iter().any(
-        |u| match (smb_nt_hash(&runtime, u), smb_nt_hash(&flash, u)) {
-            (Some(r), Some(f)) => !r.eq_ignore_ascii_case(f),
-            _ => false,
-        },
-    )
-}
-
-/// Restart samba via its rc script so smbd rebuilds the passdb→unix mapping.
-fn restart_samba() -> Result<(), String> {
-    let status = std::process::Command::new(RC_SAMBA)
-        .arg("restart")
-        .status()
-        .map_err(|e| format!("spawn {RC_SAMBA}: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{RC_SAMBA} restart exit {:?}", status.code()))
-    }
-}
-
-/// Ensure `/etc/passwd` has `user` at `uid`/`gid`: append when absent, rewrite
-/// the uid/gid fields in place when present but mismatched, no-op when correct.
-/// Returns the new text and whether it changed.
-fn apply_passwd_user(text: &str, user: &str, uid: u32, gid: u32) -> (String, bool) {
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let mut changed = false;
-    if let Some(line) = lines.iter_mut().find(|l| l.split(':').next() == Some(user)) {
-        let f: Vec<String> = line.split(':').map(str::to_string).collect();
-        if f.len() >= 4 && (f[2] != uid.to_string() || f[3] != gid.to_string()) {
-            let mut nf = f;
-            nf[2] = uid.to_string();
-            nf[3] = gid.to_string();
-            *line = nf.join(":");
-            changed = true;
-        }
-    } else {
-        lines.push(format!("{user}:x:{uid}:{gid}::/:/bin/false"));
-        changed = true;
-    }
-    (lines.join("\n"), changed)
-}
-
-/// Add `user` to `group`'s member list in `/etc/group` text if the group exists
-/// and the user is absent. Returns the new text and whether it changed.
-fn apply_group_member(text: &str, group: &str, user: &str) -> (String, bool) {
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let mut changed = false;
-    for line in lines.iter_mut() {
-        let f: Vec<String> = line.split(':').map(str::to_string).collect();
-        if f.len() >= 4 && f[0] == group {
-            let mut members: Vec<&str> = f[3].split(',').filter(|m| !m.is_empty()).collect();
-            if !members.contains(&user) {
-                members.push(user);
-                *line = format!("{}:{}:{}:{}", f[0], f[1], f[2], members.join(","));
-                changed = true;
-            }
-            break;
-        }
-    }
-    (lines.join("\n"), changed)
-}
-
-/// [`apply_passwd_user`] applied to a file, preserving a trailing newline.
-fn ensure_passwd_user(path: &str, user: &str, uid: u32, gid: u32) -> Result<bool, String> {
-    write_if_changed(path, |text| apply_passwd_user(text, user, uid, gid))
-}
-
-/// [`apply_group_member`] applied to a file, preserving a trailing newline.
-fn ensure_group_member(path: &str, group: &str, user: &str) -> Result<bool, String> {
-    write_if_changed(path, |text| apply_group_member(text, group, user))
-}
-
-/// Read `path`, apply a pure `(text) -> (new_text, changed)` transform, and
-/// write back only when it changed, preserving any trailing newline.
-fn write_if_changed(
-    path: &str,
-    transform: impl FnOnce(&str) -> (String, bool),
-) -> Result<bool, String> {
-    let original = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    let (mut out, changed) = transform(&original);
-    if !changed {
-        return Ok(false);
-    }
-    if original.ends_with('\n') && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    fs::write(path, out).map_err(|e| format!("write {path}: {e}"))?;
-    Ok(true)
-}
-
-// ── GraphQL state ────────────────────────────────────────────────────────────
-
-/// Query every endpoint for autostart containers + running VMs. Returns
-/// `(offender descriptions, per-endpoint errors)`; a broken endpoint contributes
-/// an error string rather than blanking the others.
-async fn collect_autostart(rows: &[EndpointRow]) -> (Vec<String>, Vec<String>) {
+async fn collect_autostart(rows: &[Instance]) -> (Vec<String>, Vec<String>) {
     let mut offenders = Vec::new();
     let mut errors = Vec::new();
     for ep in rows {
@@ -990,11 +628,6 @@ async fn collect_autostart(rows: &[EndpointRow]) -> (Vec<String>, Vec<String>) {
                     ));
                 }
             }
-            // A host with VM Manager switched off answers this query with an
-            // INTERNAL_SERVER_ERROR, which previously landed in `errors` and made
-            // the whole check report "autostart state could not be read" forever.
-            // A deliberately VM-less host has no autostart VMs to report, so it is
-            // a clean result — see `crate::vm_manager`.
             Err(e) => match crate::vm_manager::classify_error(&e.to_string()) {
                 crate::vm_manager::VmManager::Disabled => {}
                 _ => errors.push(format!("{}: vms: {e}", ep.name)),
@@ -1004,7 +637,6 @@ async fn collect_autostart(rows: &[EndpointRow]) -> (Vec<String>, Vec<String>) {
     (offenders, errors)
 }
 
-/// First container name, stripped of docker's leading `/`.
 fn container_name(names: &[String]) -> String {
     names
         .first()
@@ -1012,7 +644,6 @@ fn container_name(names: &[String]) -> String {
         .unwrap_or_default()
 }
 
-/// Whether a `VmState` is a running/active state that blocks an array stop.
 fn is_vm_running(state: &crate::generated::v7_3_1::vms::VmState) -> bool {
     use crate::generated::v7_3_1::vms::VmState;
     matches!(
@@ -1021,9 +652,6 @@ fn is_vm_running(state: &crate::generated::v7_3_1::vms::VmState) -> bool {
     )
 }
 
-// ── /proc walk ───────────────────────────────────────────────────────────────
-
-/// A process holding an open file that will block an array unmount.
 #[derive(Debug, PartialEq, Eq)]
 struct FdBlocker {
     pid: String,
@@ -1031,16 +659,12 @@ struct FdBlocker {
     path: String,
 }
 
-/// Array mount prefixes an open file under which blocks an unmount.
 fn is_array_path(target: &str) -> bool {
     target.starts_with("/mnt/user")
         || target.starts_with("/mnt/disk")
         || target.starts_with("/mnt/cache")
 }
 
-/// Walk `<proc_root>/<pid>/fd/*` for symlink targets under the array mounts,
-/// returning one [`FdBlocker`] per (pid, holding path). Best-effort: unreadable
-/// pids/fds are skipped (they vanish or are privileged).
 fn array_fd_blockers(proc_root: &str) -> Vec<FdBlocker> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(proc_root) else {
@@ -1049,7 +673,7 @@ fn array_fd_blockers(proc_root: &str) -> Vec<FdBlocker> {
     for pid_entry in rd.flatten() {
         let pid = pid_entry.file_name().to_string_lossy().into_owned();
         if !pid.chars().all(|c| c.is_ascii_digit()) {
-            continue; // not a pid dir
+            continue;
         }
         let fd_dir = pid_entry.path().join("fd");
         let Ok(fds) = fs::read_dir(&fd_dir) else {
@@ -1076,18 +700,12 @@ fn array_fd_blockers(proc_root: &str) -> Vec<FdBlocker> {
     out
 }
 
-/// Process name from `<pid_dir>/comm`, trimmed; empty when unreadable.
 fn read_comm(pid_dir: &Path) -> String {
     fs::read_to_string(pid_dir.join("comm"))
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
 }
 
-// ── config I/O ───────────────────────────────────────────────────────────────
-
-/// Parse an Unraid `KEY="value"` (or bare `KEY=value`) flash config into a map.
-/// Blank lines and `#` comments are ignored; surrounding double quotes are
-/// stripped from values.
 fn read_key_value_cfg(path: &str) -> Result<BTreeMap<String, String>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
     Ok(parse_key_value(&text))
@@ -1106,48 +724,6 @@ pub(crate) fn parse_key_value(text: &str) -> BTreeMap<String, String> {
         }
     }
     map
-}
-
-/// Idempotently set `KEY="value"` pairs in an Unraid flash config, preserving
-/// unrelated lines and order. Returns `Ok(true)` when the file changed,
-/// `Ok(false)` when every key already held the wanted value. Missing keys are
-/// appended.
-fn set_cfg_keys(path: &str, pairs: &[(&str, &str)]) -> Result<bool, String> {
-    let original = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    let mut lines: Vec<String> = original.lines().map(|l| l.to_string()).collect();
-    let mut changed = false;
-
-    for (key, want) in pairs {
-        let want_line = format!("{key}=\"{want}\"");
-        let mut found = false;
-        for line in lines.iter_mut() {
-            let trimmed = line.trim_start();
-            if let Some(rest) = trimmed.strip_prefix(key)
-                && rest.trim_start().starts_with('=')
-            {
-                found = true;
-                if *line != want_line {
-                    *line = want_line.clone();
-                    changed = true;
-                }
-                break;
-            }
-        }
-        if !found {
-            lines.push(want_line);
-            changed = true;
-        }
-    }
-
-    if !changed {
-        return Ok(false);
-    }
-    let mut out = lines.join("\n");
-    if original.ends_with('\n') {
-        out.push('\n');
-    }
-    fs::write(path, out).map_err(|e| format!("write {path}: {e}"))?;
-    Ok(true)
 }
 
 fn is_truthy(v: &str) -> bool {
@@ -1179,8 +755,8 @@ mod tests {
         let p = write_tmp("st-missing", "startArray=\"yes\"\n");
         let f = check_shutdown_timeout(p.to_str().unwrap()).unwrap();
         assert_eq!(f.severity, Severity::Crit);
-        assert_eq!(f.id, "shutdown-timeout");
-        assert!(f.repair.is_some());
+        assert_eq!(crate::checks::id(&f), "shutdown-timeout");
+        assert!(!f.remediation.is_empty());
         fs::remove_file(p).ok();
     }
 
@@ -1197,7 +773,7 @@ mod tests {
         let p = write_tmp("st-high", "shutdownTimeout=\"300\"\n");
         let f = check_shutdown_timeout(p.to_str().unwrap()).unwrap();
         assert_eq!(f.severity, Severity::Warn);
-        assert!(f.repair.is_some());
+        assert!(!f.remediation.is_empty());
         fs::remove_file(p).ok();
     }
 
@@ -1206,27 +782,7 @@ mod tests {
         let p = write_tmp("st-ok", "shutdownTimeout=\"90\"\n");
         let f = check_shutdown_timeout(p.to_str().unwrap()).unwrap();
         assert_eq!(f.severity, Severity::Ok);
-        assert!(f.repair.is_none());
-        fs::remove_file(p).ok();
-    }
-
-    #[test]
-    fn shutdown_timeout_repair_is_idempotent() {
-        let p = write_tmp("st-repair", "shutdownTimeout=\"0\"\nstartArray=\"yes\"\n");
-        let path = p.to_str().unwrap();
-        // First run flips it and reports a change.
-        let (ok, msg) = repair_shutdown_timeout(path);
-        assert!(ok, "{msg}");
-        // It is now Ok.
-        assert_eq!(check_shutdown_timeout(path).unwrap().severity, Severity::Ok);
-        // Unrelated key preserved.
-        let cfg = read_key_value_cfg(path).unwrap();
-        assert_eq!(cfg.get("startArray").unwrap(), "yes");
-        assert_eq!(cfg.get("shutdownTimeout").unwrap(), "120");
-        // Second run is a no-op.
-        let (ok2, msg2) = repair_shutdown_timeout(path);
-        assert!(ok2);
-        assert!(msg2.contains("no change"), "{msg2}");
+        assert!(f.remediation.is_empty());
         fs::remove_file(p).ok();
     }
 
@@ -1237,7 +793,7 @@ mod tests {
         assert_eq!(f.severity, Severity::Warn);
         assert!(f.detail.contains("mirror-to-flash"));
         assert!(f.detail.contains("remote target"));
-        assert!(f.repair.is_some());
+        assert!(!f.remediation.is_empty());
         fs::remove_file(p).ok();
     }
 
@@ -1249,37 +805,7 @@ mod tests {
         );
         let f = check_syslog_mirror(p.to_str().unwrap()).unwrap();
         assert_eq!(f.severity, Severity::Ok);
-        assert!(f.repair.is_none());
-        fs::remove_file(p).ok();
-    }
-
-    #[test]
-    fn syslog_mirror_repair_is_idempotent_and_uses_placeholder() {
-        let p = write_tmp("sl-repair", "MIRROR=\"no\"\nREMOTESERVER=\"\"\n");
-        let path = p.to_str().unwrap();
-        // Ensure no fleet host bleeds in from the environment during the test.
-        unsafe {
-            std::env::remove_var(REMOTE_SYSLOG_ENV);
-        }
-        let (ok, msg) = repair_syslog_mirror(path);
-        assert!(ok, "{msg}");
-        assert!(msg.contains(DEFAULT_REMOTE_SYSLOG), "{msg}");
-        assert_eq!(check_syslog_mirror(path).unwrap().severity, Severity::Ok);
-        let (ok2, msg2) = repair_syslog_mirror(path);
-        assert!(ok2);
-        assert!(msg2.contains("no change"), "{msg2}");
-        fs::remove_file(p).ok();
-    }
-
-    #[test]
-    fn set_cfg_keys_appends_missing_and_preserves_others() {
-        let p = write_tmp("cfg-append", "startArray=\"yes\"\n");
-        let path = p.to_str().unwrap();
-        let changed = set_cfg_keys(path, &[("shutdownTimeout", "120")]).unwrap();
-        assert!(changed);
-        let cfg = read_key_value_cfg(path).unwrap();
-        assert_eq!(cfg.get("startArray").unwrap(), "yes");
-        assert_eq!(cfg.get("shutdownTimeout").unwrap(), "120");
+        assert!(f.remediation.is_empty());
         fs::remove_file(p).ok();
     }
 
@@ -1294,12 +820,10 @@ mod tests {
 
     #[test]
     fn array_fd_blockers_reports_open_array_handles() {
-        // Build a fake /proc/<pid>/fd tree with one array symlink and one not.
         let root = std::env::temp_dir().join(format!("unraid-proc-{}", std::process::id()));
         fs::remove_dir_all(&root).ok();
         let target = root.join("mnt-user-appdata-db");
         fs::create_dir_all(&target).unwrap();
-        // A non-array target to prove filtering.
         let other = root.join("var-log");
         fs::create_dir_all(&other).unwrap();
 
@@ -1307,13 +831,8 @@ mod tests {
         let fd_dir = pid_dir.join("fd");
         fs::create_dir_all(&fd_dir).unwrap();
         fs::write(pid_dir.join("comm"), "smbd\n").unwrap();
-        // fd 3 → an array path (via a symlink whose target string starts /mnt/user);
-        // we can't create a literal /mnt/user symlink target dir, so point the link
-        // at a path *string* under /mnt/user that need not exist (read_link reads the
-        // target, not the destination).
         std::os::unix::fs::symlink("/mnt/user/appdata/db/data.mdb", fd_dir.join("3")).unwrap();
         std::os::unix::fs::symlink("/var/log/syslog", fd_dir.join("4")).unwrap();
-        // A non-pid dir must be ignored.
         fs::create_dir_all(root.join("acpi")).unwrap();
 
         let blockers = array_fd_blockers(root.to_str().unwrap());
@@ -1322,10 +841,9 @@ mod tests {
         assert_eq!(blockers[0].comm, "smbd");
         assert_eq!(blockers[0].path, "/mnt/user/appdata/db/data.mdb");
 
-        // The corresponding finding is a suggest-only Warn (no repair).
         let f = check_array_unmount_blockers(root.to_str().unwrap()).unwrap();
         assert_eq!(f.severity, Severity::Warn);
-        assert!(f.repair.is_none());
+        assert!(f.remediation.is_empty());
 
         fs::remove_dir_all(&root).ok();
     }
@@ -1336,16 +854,6 @@ mod tests {
         assert!(check_syslog_mirror("/nonexistent/rsyslog.cfg").is_none());
     }
 
-    #[test]
-    fn repair_unknown_id_reports_not_ok() {
-        let out = repair(r#"{"provider":"unraid","repair_id":"nope"}"#).expect("encodes");
-        let o: RepairOutcome = serde_json::from_str(&out).unwrap();
-        assert!(!o.ok);
-        assert!(o.message.contains("no repair"));
-    }
-
-    // ── samba passdb→unix mapping ──────────────────────────
-
     const SMB_LINE: &str = "orca:999:XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX:31D6CFE0D16AE931B73C59D7E0C089C0:[U          ]:LCT-00000000:";
 
     #[test]
@@ -1355,7 +863,6 @@ mod tests {
         assert_eq!(e[0].user, "orca");
         assert_eq!(e[0].uid, 999);
         assert_eq!(e[0].nt_hash, "31D6CFE0D16AE931B73C59D7E0C089C0");
-        // Malformed rows are dropped.
         assert!(parse_smbpasswd("garbage\norca:notanint:a:b:c:d:").is_empty());
     }
 
@@ -1367,7 +874,6 @@ mod tests {
             managed_users(&flash, Some("alice, bob".to_string())),
             vec!["alice".to_string(), "bob".to_string()]
         );
-        // Empty override falls back to the flash list.
         assert_eq!(
             managed_users(&flash, Some("  ".to_string())),
             vec!["orca".to_string()]
@@ -1376,7 +882,6 @@ mod tests {
 
     #[test]
     fn classify_flags_uid_mismatch_and_missing_account() {
-        // Mode 1: unix account missing.
         assert_eq!(
             classify_user(Some(999), None, Some("A"), Some("A")),
             MappingVerdict::Corrupt {
@@ -1384,7 +889,6 @@ mod tests {
                 getent: None
             }
         );
-        // Mode 1: uid mismatch (outranks a concurrent hash divergence).
         assert_eq!(
             classify_user(Some(999), Some(1000), Some("A"), Some("B")),
             MappingVerdict::Corrupt {
@@ -1404,12 +908,10 @@ mod tests {
 
     #[test]
     fn classify_ok_when_everything_agrees() {
-        // Hashes compared case-insensitively.
         assert_eq!(
             classify_user(Some(999), Some(999), Some("abcd"), Some("ABCD")),
             MappingVerdict::Ok
         );
-        // No passdb entry and no runtime hash → nothing to flag.
         assert_eq!(
             classify_user(None, None, None, Some("ABCD")),
             MappingVerdict::Ok
@@ -1422,98 +924,8 @@ mod tests {
     }
 
     #[test]
-    fn passdb_diverges_detects_hash_drift() {
-        let rt = "orca:999:X:AAAA:[U]:LCT-0:\n";
-        let flash = "orca:999:X:BBBB:[U]:LCT-0:\n";
-        assert!(passdb_diverges(rt, flash, &["orca".to_string()]));
-        assert!(!passdb_diverges(rt, rt, &["orca".to_string()]));
-        // Unknown managed user → no divergence.
-        assert!(!passdb_diverges(rt, flash, &["nobody".to_string()]));
-    }
-
-    #[test]
     fn parse_getent_uid_reads_third_field() {
         assert_eq!(parse_getent_uid("orca:x:999:100::/:/bin/false"), Some(999));
         assert_eq!(parse_getent_uid(""), None);
-    }
-
-    #[test]
-    fn apply_passwd_user_appends_when_absent() {
-        let (out, changed) = apply_passwd_user("root:x:0:0::/root:/bin/bash\n", "orca", 999, 100);
-        assert!(changed);
-        assert!(out.contains("orca:x:999:100::/:/bin/false"));
-        // Idempotent: correct entry present → no change.
-        let (_, changed2) = apply_passwd_user(&out, "orca", 999, 100);
-        assert!(!changed2);
-    }
-
-    #[test]
-    fn apply_passwd_user_rewrites_uid_in_place() {
-        let (out, changed) = apply_passwd_user("orca:x:1000:100::/:/bin/false", "orca", 999, 100);
-        assert!(changed);
-        assert_eq!(out, "orca:x:999:100::/:/bin/false");
-        // Only one entry — no duplicate appended.
-        assert_eq!(out.lines().filter(|l| l.starts_with("orca:")).count(), 1);
-    }
-
-    #[test]
-    fn apply_group_member_adds_once() {
-        let (out, changed) = apply_group_member("users:x:100:bob\nwheel:x:10:\n", "users", "orca");
-        assert!(changed);
-        assert_eq!(out.lines().next().unwrap(), "users:x:100:bob,orca");
-        // Idempotent.
-        let (_, changed2) = apply_group_member(&out, "users", "orca");
-        assert!(!changed2);
-        // Missing group → no change.
-        let (_, changed3) = apply_group_member("wheel:x:10:\n", "users", "orca");
-        assert!(!changed3);
-    }
-
-    #[test]
-    fn samba_repairs_are_privileged_suggest_only() {
-        for id in ["samba-account-mapping", "samba-passdb-flash"] {
-            let r = config_repair(id, "x");
-            assert!(
-                !r.automatic,
-                "{id} must never auto-run (rc.samba restart drops SMB)"
-            );
-            assert!(r.privileged, "{id} must be privileged");
-        }
-    }
-
-    #[test]
-    fn passdb_flash_repair_is_noop_when_equal() {
-        let rt = write_tmp("pdb-rt-eq", "orca:999:X:AAAA:[U]:LCT-0:\n");
-        let flash = write_tmp("pdb-flash-eq", "orca:999:X:AAAA:[U]:LCT-0:\n");
-        unsafe {
-            std::env::remove_var(SMB_USERS_ENV);
-        }
-        let (ok, msg) = repair_samba_passdb_flash(rt.to_str().unwrap(), flash.to_str().unwrap());
-        assert!(ok, "{msg}");
-        assert!(msg.contains("no change"), "{msg}");
-        assert!(!fs::exists(format!("{}.bak", flash.to_str().unwrap())).unwrap_or(false));
-        fs::remove_file(rt).ok();
-        fs::remove_file(flash).ok();
-    }
-
-    #[test]
-    fn passdb_flash_repair_propagates_and_backs_up() {
-        let rt = write_tmp("pdb-rt-div", "orca:999:X:AAAA:[U]:LCT-0:\n");
-        let flash = write_tmp("pdb-flash-div", "orca:999:X:BBBB:[U]:LCT-0:\n");
-        unsafe {
-            std::env::remove_var(SMB_USERS_ENV);
-        }
-        let (ok, msg) = repair_samba_passdb_flash(rt.to_str().unwrap(), flash.to_str().unwrap());
-        assert!(ok, "{msg}");
-        // Backup captured the stale copy; flash now matches runtime.
-        let bak = format!("{}.bak", flash.to_str().unwrap());
-        assert!(fs::read_to_string(&bak).unwrap().contains("BBBB"));
-        assert!(fs::read_to_string(&flash).unwrap().contains("AAAA"));
-        // Second run is a no-op.
-        let (ok2, msg2) = repair_samba_passdb_flash(rt.to_str().unwrap(), flash.to_str().unwrap());
-        assert!(ok2 && msg2.contains("no change"), "{msg2}");
-        fs::remove_file(rt).ok();
-        fs::remove_file(flash).ok();
-        fs::remove_file(bak).ok();
     }
 }

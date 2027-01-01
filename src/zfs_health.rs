@@ -1,17 +1,9 @@
-//! Read-only ZFS pool state from the SPL kstat tree.
-//!
-//! OpenZFS publishes one directory per imported pool under
-//! `/proc/spl/kstat/zfs/<pool>/` with a `state` file (`ONLINE`, `DEGRADED`, ...).
-//! Reading it needs no subprocess. Pools that are not imported have no entry,
-//! so they are invisible here. Scrub age and error counts are not in kstat.
-
 use std::fs;
 
 use plugin_toolkit::contract::diagnostics::{Finding, Severity};
 
 use crate::checks::finding;
 
-/// (pool, state) for every imported pool under `kstat_root`, sorted by name.
 pub(crate) fn pool_states(kstat_root: &str) -> Vec<(String, String)> {
     let Ok(rd) = fs::read_dir(kstat_root) else {
         return Vec::new();
@@ -74,7 +66,6 @@ mod tests {
 
     fn fake(pools: &[(&str, &str)]) -> FakeRoot {
         let r = FakeRoot::new("zfs");
-        // Global kstat files sit beside pool dirs and must be skipped.
         r.write("arcstats", "13 1 0x01 ...\n");
         for (p, s) in pools {
             r.write(&format!("{p}/state"), &format!("{s}\n"));
@@ -99,7 +90,7 @@ mod tests {
             ("zfs1", "SUSPENDED"),
         ]);
         let f = check(root.str());
-        let ids: Vec<&str> = f.iter().map(|f| f.id.as_str()).collect();
+        let ids: Vec<String> = f.iter().map(crate::checks::id).collect();
         assert_eq!(
             ids,
             [
@@ -111,7 +102,7 @@ mod tests {
         assert_eq!(f[0].severity, Severity::Warn);
         assert_eq!(f[1].severity, Severity::Ok);
         assert_eq!(f[2].severity, Severity::Crit);
-        assert!(f.iter().all(|f| f.repair.is_none()));
+        assert!(f.iter().all(|f| f.remediation.is_empty()));
     }
 
     #[test]

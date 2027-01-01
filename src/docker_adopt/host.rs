@@ -1,10 +1,3 @@
-//! Side effects on the Unraid host: the docker CLI, Unraid's dockerMan PHP and
-//! scripts, and the files they read. Every process is spawned argv-style.
-//!
-//! [`HostOps`] is the seam the apply path drives, so it can be tested with a
-//! mock; [`LiveOps`] is the real host, with privileged work delegated to a
-//! [`PrivilegedRunner`](super::privileged::PrivilegedRunner).
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -27,12 +20,8 @@ pub const ICON_CACHES: &[&str] = &[
     "/usr/local/emhttp/state/plugins/dynamix.docker.manager/images",
 ];
 pub const APPDATA: &str = "/mnt/user/appdata";
-/// Unraid's Docker settings, including the daemon's default log rotation.
 pub const DOCKER_CFG: &str = "/boot/config/docker.cfg";
 
-/// The exact prologue of `scripts/rebuild_container`: dockerMan's helpers
-/// need these globals before `xmlToCommand` or `getAllInfo` will run. Every
-/// render and refresh goes through this one constant.
 pub const PHP_PROLOGUE: &str = r#"$docroot="/usr/local/emhttp";
 require_once "$docroot/plugins/dynamix.docker.manager/include/DockerClient.php";
 $DockerClient = new DockerClient(); $DockerTemplates = new DockerTemplates();
@@ -41,19 +30,12 @@ $custom = DockerUtil::custom(); $subnet = DockerUtil::network($custom); $cpus = 
 
 pub const PHP: &str = "/usr/bin/php";
 
-/// Keeps PHP notices out of stdout, which carries the rendered command.
 const PHP_STDERR_ERRORS: &str = "-ddisplay_errors=stderr";
 
-/// Fixed `PATH` for every spawned program, so a root caller's environment
-/// cannot steer what helper scripts resolve.
 const SAFE_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 const ROOT_HOME: &str = "HOME=/root";
 
-/// Runs `program`. As root the environment is cleared to [`SAFE_PATH`] via
-/// `env -i` (the toolkit `Command` cannot clear it) so the caller cannot steer
-/// helper scripts; `HOME=/root` keeps docker's registry auth in
-/// `/root/.docker/config.json`. Unprivileged runs keep the environment.
 pub async fn run(program: &str, args: &[&str]) -> Result<String> {
     let cmd = if euid() == Some(0) {
         Command::new("/usr/bin/env").args(["-i", SAFE_PATH, ROOT_HOME, program])
@@ -68,8 +50,6 @@ pub async fn run(program: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// The Docker CLI on Unraid, by absolute path so a root caller never
-/// resolves it through `PATH`.
 pub const DOCKER: &str = "/usr/bin/docker";
 
 pub async fn docker(args: &[&str]) -> Result<String> {
@@ -91,7 +71,6 @@ fn first_of(raw: Value, what: &str) -> Result<Value> {
     }
 }
 
-/// `docker container inspect`, typed and raw.
 pub async fn inspect_container_raw(name: &str) -> Result<(ContainerInspect, Value)> {
     let out = docker(&["container", "inspect", name]).await?;
     let raw = first_of(
@@ -130,7 +109,6 @@ pub async fn inspect_volume(name: &str) -> Result<VolumeInspect> {
     Ok(serde_json::from_value(raw)?)
 }
 
-/// Every volume on the host, by name.
 pub async fn inspect_volumes() -> Result<BTreeMap<String, VolumeInspect>> {
     let names = lines(&docker(&["volume", "ls", "-q"]).await?);
     if names.is_empty() {
@@ -140,8 +118,6 @@ pub async fn inspect_volumes() -> Result<BTreeMap<String, VolumeInspect>> {
     args.extend(names.iter().map(String::as_str));
     let all: Vec<VolumeInspect> = match docker(&args).await {
         Ok(out) => serde_json::from_str(&out).context("decode docker volume inspect")?,
-        // One volume removed between the listing and the inspect fails the
-        // whole batch; inspect one by one and skip any that are gone.
         Err(_) => {
             let mut all = Vec::new();
             for n in &names {
@@ -181,8 +157,6 @@ pub fn read_autostart() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Container names from the autostart file. A line may carry a trailing wait
-/// value after the name.
 pub fn parse_autostart(s: &str) -> Vec<String> {
     s.lines()
         .filter_map(|l| l.split_whitespace().next())
@@ -190,7 +164,6 @@ pub fn parse_autostart(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// The autostart file with `name` present or absent; `None` when unchanged.
 pub fn autostart_with(cur: &str, name: &str, on: bool) -> Option<String> {
     let present = parse_autostart(cur).iter().any(|n| n == name);
     if present == on {
@@ -213,8 +186,6 @@ pub fn autostart_with(cur: &str, name: &str, on: bool) -> Option<String> {
     Some(next)
 }
 
-/// Daemon-wide default log options from Unraid's Docker settings; a new
-/// container inherits these unless the command overrides them.
 pub fn daemon_log_opts(cfg: &str) -> BTreeMap<String, String> {
     let get = |key: &str| {
         cfg.lines().find_map(|l| {
@@ -236,8 +207,6 @@ pub fn daemon_log_opts(cfg: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// 16 random hex chars (urandom; time/pid/counter as a fallback): temp
-/// names, run ids and copy nonces.
 pub fn random_suffix() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     let mut b = [0u8; 8];
@@ -261,9 +230,6 @@ pub fn random_suffix() -> String {
     sha256_hex(seed.as_bytes())[..16].to_string()
 }
 
-/// The `docker create` command dockerMan would run for `xml`. The candidate is
-/// written to a private, randomly named temp file because `xmlToCommand`
-/// takes a path.
 pub async fn render_command(xml: &str) -> Result<String> {
     let path = std::env::temp_dir().join(format!("orca-unraid-render-{}.xml", random_suffix()));
     fs::OpenOptions::new()
@@ -296,7 +262,6 @@ pub fn is_nonempty_dir(p: &Path) -> bool {
     fs::read_dir(p).is_ok_and(|mut d| d.next().is_some())
 }
 
-/// `my-*.xml` templates and the `<Name>` each declares.
 pub fn list_templates() -> Vec<(String, Option<String>)> {
     let Ok(rd) = fs::read_dir(super::template::TEMPLATES_DIR) else {
         return Vec::new();
@@ -314,14 +279,12 @@ pub fn list_templates() -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// Content of the first compose file in `dir`.
 pub fn compose_file(dir: &Path) -> Option<String> {
     super::orphans::COMPOSE_FILES
         .iter()
         .find_map(|f| fs::read_to_string(dir.join(f)).ok())
 }
 
-/// Effective uid of this process, from procfs; `None` off Linux.
 pub fn euid() -> Option<u32> {
     let status = fs::read_to_string("/proc/self/status").ok()?;
     status
@@ -331,7 +294,6 @@ pub fn euid() -> Option<u32> {
         .and_then(|u| u.parse().ok())
 }
 
-/// What the apply path does to the host.
 pub trait HostOps: Send + Sync {
     fn docker<'a>(&'a self, args: &'a [&'a str]) -> BoxFuture<'a, Result<String>>;
     fn inspect_container<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<ContainerInspect>>;

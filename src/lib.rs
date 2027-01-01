@@ -1,32 +1,8 @@
-//! Unraid GraphQL client — typed facade over [`unraid_generated`].
-//!
-//! Transport (HTTP, headers, retries) goes through [`graphql::Client`]. Each
-//! public method picks the right generated `GraphQLQuery` impl and routes
-//! through [`graphql::Client::query_typed`], which round-trips a typed
-//! `Response<ResponseData>` over the wire — no opaque JSON intermediate
-//! (see [[feedback-no-serde-json-value]]).
-//!
-//! Slice A: only Unraid 7.3.1 wired. Slice B adds runtime version probe +
-//! schema drift detection.
-
 #[allow(non_camel_case_types, unused_imports, dead_code, clippy::all)]
 pub mod generated {
     include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 }
 
-/// Auto-generated orca tool surface — one `#[orca_tool]` per GraphQL operation,
-/// emitted by `build/surface.rs` from the codegen'd query modules. Query
-/// operations surface as read tools, mutations as `role = "admin"` tools; args
-/// carry the operation's `Variables` (plus endpoint/override selection) and the
-/// return is the typed `ResponseData`. Adding a `.graphql` file auto-surfaces a
-/// tool — nothing here is hand-written.
-#[allow(non_camel_case_types, clippy::all)]
-pub mod surface {
-    include!(concat!(env!("OUT_DIR"), "/unraid_surface.rs"));
-}
-
-#[cfg(test)]
-mod api_coverage;
 pub mod authz;
 pub mod backup;
 pub mod checks;
@@ -34,16 +10,14 @@ pub mod cifs_mounts;
 pub mod deploy;
 pub mod disk_health;
 pub mod docker_adopt;
-pub mod docker_container_delete;
 pub mod dstate;
-pub mod endpoint;
 pub mod exports;
 pub mod host_settings;
 pub mod host_settings_write;
+pub mod instance;
 pub mod labels;
 pub mod libvirt_stack;
 pub mod mover;
-pub mod nfs_fsid;
 pub mod nfs_hygiene;
 pub mod parity;
 pub mod parity_control;
@@ -57,7 +31,6 @@ pub mod smb_share_write;
 pub mod smb_shares;
 #[cfg(test)]
 pub(crate) mod test_support;
-pub mod tools;
 pub mod topology;
 pub mod unit_provider;
 pub mod ups;
@@ -70,8 +43,6 @@ pub mod vm_power;
 pub mod vm_xml;
 pub mod zfs_health;
 
-/// Diagnostics-provider registry name (the `Finding.provider` / `RepairArgs.provider`
-/// key and the `diagnostics` [`crate::registration`] backend name).
 pub const PROVIDER: &str = "unraid";
 
 use crate::generated::v7_3_1::{
@@ -88,16 +59,6 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::version::UnraidVersion;
 
-/// Which committed schema module backs a [`Client`].
-///
-/// Only one variant today — adding 7.4 is mechanical:
-/// 1. Drop the introspection JSON in `projects/plugins/unraid/schemas/`.
-/// 2. Add a `V7_4_X` variant.
-/// 3. Each `Client` method `match`es on `self.api` and routes to the
-///    matching `crate::generated::v7_4_X::*` types.
-///
-/// `#[non_exhaustive]` so future variants don't break downstream
-/// `match` statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApiVersion {
@@ -105,17 +66,12 @@ pub enum ApiVersion {
 }
 
 impl ApiVersion {
-    /// The version this enum was generated from.
     pub fn as_str(self) -> &'static str {
         match self {
             ApiVersion::V7_3_1 => "7.3.1",
         }
     }
 
-    /// Pick an [`ApiVersion`] for a [`UnraidVersion`]. Returns `None`
-    /// when the probed version has no matching committed schema — callers
-    /// should warn via [`Client::warn_on_drift`] and either bail or fall
-    /// back to the newest known variant (currently 7.3.1).
     pub fn from_probed(v: &UnraidVersion) -> Option<Self> {
         match v.module? {
             "v7_3_1" => Some(ApiVersion::V7_3_1),
@@ -123,7 +79,6 @@ impl ApiVersion {
         }
     }
 
-    /// Newest committed version. Today: `V7_3_1`.
     pub fn newest() -> Self {
         ApiVersion::V7_3_1
     }
@@ -131,18 +86,8 @@ impl ApiVersion {
 
 #[derive(Clone)]
 pub struct Config {
-    /// Resolved URL of the host's GraphQL front (`scheme://host[:port]`); the
-    /// `/graphql` path is appended. Registered endpoints resolve this from
-    /// their routes — see [`crate::endpoint::resolve_config`].
     pub url: String,
-    /// Unraid API key, sent as the `x-api-key` header. Generate one in
-    /// Settings → Management Access → API Keys on the Unraid web UI.
-    /// The `Authorization: Bearer` header is ignored by the Unraid GraphQL
-    /// endpoint — calls without `x-api-key` fall through to browser-session
-    /// CSRF auth and fail with `Invalid CSRF token`.
     pub api_key: String,
-    /// Sent as `x-csrf-token` when set. The unix-socket path to the API
-    /// rejects an api-key-only request with `Invalid CSRF token`.
     pub csrf_token: Option<String>,
     pub insecure: bool,
 }
@@ -182,7 +127,6 @@ impl Config {
         format!("{}/graphql", self.url.trim().trim_end_matches('/'))
     }
 
-    /// Request headers every GraphQL call carries.
     pub(crate) fn headers(&self) -> HashMap<String, String> {
         let mut headers = HashMap::new();
         headers.insert("x-api-key".to_string(), self.api_key.clone());
@@ -220,23 +164,19 @@ impl From<GraphQlErrors> for UnraidError {
     }
 }
 
-/// Result of [`Client::warn_on_drift`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriftStatus {
-    /// Live schema hash == committed schema hash for the probed version.
     Match,
-    /// Live and committed both exist but their hashes differ.
     Drifted {
         version: String,
         embedded_sha: String,
         live_sha: String,
     },
-    /// Live host's version has no committed schema in `unraid-generated`.
-    Unsupported { version: String, live_sha: String },
-    /// `vars { version }` returned null — couldn't determine the version.
+    Unsupported {
+        version: String,
+        live_sha: String,
+    },
     ProbeReturnedNull,
-    /// Introspection POST failed (network / auth). Caller's actual query
-    /// will surface the underlying error; drift check is best-effort.
     ProbeFailed,
 }
 
@@ -255,14 +195,10 @@ pub struct Client {
 }
 
 impl Client {
-    /// Build a client pinned to the newest committed schema
-    /// ([`ApiVersion::newest`]). Use [`Client::new_with`] to pin a
-    /// specific version, or [`Client::new_probed`] to auto-detect.
     pub fn new(cfg: Config) -> Self {
         Self::new_with(cfg, ApiVersion::newest())
     }
 
-    /// Build a client pinned to a specific [`ApiVersion`].
     pub fn new_with(cfg: Config, api: ApiVersion) -> Self {
         Self {
             endpoint: cfg.endpoint(),
@@ -273,11 +209,6 @@ impl Client {
         }
     }
 
-    /// Probe the live host's version, pick the matching [`ApiVersion`],
-    /// and build a client. Returns `Err` only if the probe call itself
-    /// failed (network / auth); if the probed version has no committed
-    /// schema, falls back to [`ApiVersion::newest`] and emits a drift
-    /// warning on first use.
     pub async fn new_probed(cfg: Config) -> Result<Self, UnraidError> {
         let probe = Self::new(cfg.clone());
         let raw = probe.probe_version().await?.unwrap_or_default();
@@ -286,12 +217,10 @@ impl Client {
         Ok(Self::new_with(cfg, api))
     }
 
-    /// Full GraphQL URL this client queries.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
-    /// The schema version this client routes through.
     pub fn api_version(&self) -> ApiVersion {
         self.api
     }
@@ -309,28 +238,20 @@ impl Client {
         self.run::<Shares>(shares::Variables).await
     }
 
-    /// Enumerate Docker containers managed by this Unraid host. The
-    /// topology collector maps each into a `container` claim so Unraid
-    /// docker workloads surface in the systems graph (the local docker
-    /// socket is root:docker-only, so the GraphQL API is the supported
-    /// read path on Unraid).
     pub async fn docker_containers(&self) -> Result<docker_containers::ResponseData, UnraidError> {
         self.run::<DockerContainers>(docker_containers::Variables)
             .await
     }
 
-    /// `upsDevices` — live UPS state (battery, power) for the core ups provider.
     pub async fn ups_devices(&self) -> Result<ups_devices::ResponseData, UnraidError> {
         self.run::<UpsDevices>(ups_devices::Variables).await
     }
 
-    /// `upsConfiguration` — apcupsd thresholds + kill-power for the ups provider.
     pub async fn ups_configuration(&self) -> Result<ups_configuration::ResponseData, UnraidError> {
         self.run::<UpsConfiguration>(ups_configuration::Variables)
             .await
     }
 
-    /// `configureUps` — apply UPS thresholds / kill-power over the Unraid API.
     pub async fn configure_ups(
         &self,
         config: configure_ups::UPSConfigInput,
@@ -343,15 +264,10 @@ impl Client {
         self.run::<ParityHistory>(parity_history::Variables).await
     }
 
-    /// Enumerate VM domains this Unraid host manages. Used by the diagnostics
-    /// `docker-vm-autostart` check to flag running VMs that can stall an array
-    /// stop — the 7.3.1 `VmDomain` type exposes no autostart flag, so only
-    /// running state is available.
     pub async fn vms(&self) -> Result<vms::ResponseData, UnraidError> {
         self.run::<Vms>(vms::Variables).await
     }
 
-    /// CPU feature flags (`info.cpu.flags`); `None` when the API reports none.
     pub async fn cpu_flags(&self) -> Result<Option<Vec<String>>, UnraidError> {
         let data = self.run::<CpuFlags>(cpu_flags::Variables).await?;
         Ok(data.info.cpu.flags)
@@ -364,23 +280,11 @@ impl Client {
         self.run::<AddPlugin>(add_plugin::Variables { input }).await
     }
 
-    /// Probe the running Unraid version via `vars { version }`. Requires
-    /// a valid API key (`x-api-key` header) — introspection is open but
-    /// `vars` falls through to browser-session CSRF auth when unkeyed and
-    /// fails. Returns the raw version string ("7.3.1", "7.3.0-rc1", etc.)
-    /// so callers can route to the matching generated client module.
     pub async fn probe_version(&self) -> Result<Option<String>, UnraidError> {
         let data = self.run::<VarsVersion>(vars_version::Variables).await?;
         Ok(data.vars.version)
     }
 
-    /// Outcome of a [`Client::warn_on_drift`] call.
-    /// `unsupported` means the live host's version has no committed
-    /// schema; `drifted` means we have a committed schema but its hash
-    /// differs from the live introspection.
-    ///
-    /// Both states emit one `tracing::warn` per (endpoint, version, live
-    /// sha) tuple — repeated calls within the same process are silent.
     pub async fn warn_on_drift(&self) -> Result<DriftStatus, UnraidError> {
         let version = match self.probe_version().await? {
             Some(v) => v,
@@ -405,12 +309,8 @@ impl Client {
                 live_sha: live_sha.clone(),
             },
         };
-        // Dedupe key: same endpoint + same version + same live sha = one warn.
         let key = format!("{}|{}|{}", self.endpoint, version, live_sha);
         let mut set = warned_keys().lock().expect("warned_keys poisoned");
-        // Cardinality is bounded in practice (few endpoints × few versions ×
-        // a couple of live shas), but a long-running daemon hitting many
-        // upstreams could grow this without bound. Bound it.
         const MAX_WARNED_KEYS: usize = 256;
         if set.len() >= MAX_WARNED_KEYS {
             set.clear();
@@ -427,15 +327,13 @@ impl Client {
                     version = %version,
                     embedded_sha256 = %embedded_sha,
                     live_sha256 = %live_sha,
-                    "unraid schema drift: live introspection differs from committed schema — \
-                     queries may break; run `unraid.schema --check_drift` to confirm",
+                    "unraid schema drift: live introspection differs from committed schema; queries may break",
                 ),
                 DriftStatus::Unsupported { .. } => tracing::warn!(
                     endpoint = %self.endpoint,
                     version = %version,
                     live_sha256 = %live_sha,
-                    "unraid version has no committed schema — pull one via \
-                     `unraid.schema --from <url> --dir projects/plugins/unraid/schemas`",
+                    "unraid version has no committed schema",
                 ),
                 _ => {}
             }
@@ -451,10 +349,6 @@ impl Client {
             .await
     }
 
-    /// Run any generated [`GraphQLQuery`] and return its typed `ResponseData`.
-    /// This is the generic entry the auto-generated tool surface
-    /// (`build/surface.rs`) dispatches through; the hand-written methods above
-    /// are thin typed aliases over the same path.
     pub async fn query<Q>(&self, variables: Q::Variables) -> Result<Q::ResponseData, UnraidError>
     where
         Q: GraphQLQuery,
@@ -462,9 +356,6 @@ impl Client {
         self.run::<Q>(variables).await
     }
 
-    /// Send a hand-written GraphQL document and return its `data`. Used for
-    /// mutations kept out of `queries/`, where every operation auto-surfaces
-    /// as an ungated tool, so the execute-gated verb is the only entry point.
     pub async fn mutate_raw(
         &self,
         document: &str,
@@ -473,7 +364,6 @@ impl Client {
         self.raw(document, variables).await
     }
 
-    /// Send a hand-written read-only GraphQL document and return its `data`.
     pub async fn query_raw(
         &self,
         document: &str,
